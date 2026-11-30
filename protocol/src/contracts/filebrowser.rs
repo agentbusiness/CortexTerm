@@ -9,7 +9,10 @@ pub mod methods {
     pub const UPLOAD_WRITE: &str = "filebrowser.upload.write";
     pub const UPLOAD_FINISH: &str = "filebrowser.upload.finish";
     pub const UPLOAD_CANCEL: &str = "filebrowser.upload.cancel";
-    pub const ALL: &[&str] = &[LIST, READ, UPLOAD_START, UPLOAD_WRITE, UPLOAD_FINISH, UPLOAD_CANCEL];
+    /// [`super::Transfer`] -> [`super::Received`]: the bytes an open upload has, so a sender that
+    /// lost its link can continue from there.
+    pub const UPLOAD_RESUME: &str = "filebrowser.upload.resume";
+    pub const ALL: &[&str] = &[LIST, READ, UPLOAD_START, UPLOAD_WRITE, UPLOAD_FINISH, UPLOAD_CANCEL, UPLOAD_RESUME];
 }
 
 pub const CHUNK_BYTES: usize = 256 * 1024;
@@ -85,6 +88,11 @@ pub struct UploadWrite {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Received {
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Saved {
     pub path: String,
     pub bytes: u64,
@@ -122,6 +130,8 @@ pub mod native {
     pub enum State {
         Choosing,
         Running,
+        /// The mesh link dropped; the transfer retries for a few minutes from where it stopped.
+        Reconnecting,
         Done,
         Cancelled,
         Error,

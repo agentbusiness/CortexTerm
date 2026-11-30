@@ -1,7 +1,7 @@
 [plugin]
 id = "filebrowser"
 name = "File Browser"
-version = "0.1.11"
+version = "0.1.12"
 description = "Home-rooted file browsing and native file transfers for mesh computers."
 license = "UNLICENSED"
 platforms = ["macos", "linux"]
@@ -12,7 +12,7 @@ contract = "filebrowser@1"
 dir = "backend"
 build = ["cargo", "build", "--release"]
 exec = "backend/target/release/cc-filebrowser"
-provides = ["filebrowser.list", "filebrowser.read", "filebrowser.upload.start", "filebrowser.upload.write", "filebrowser.upload.finish", "filebrowser.upload.cancel"]
+provides = ["filebrowser.list", "filebrowser.read", "filebrowser.upload.start", "filebrowser.upload.write", "filebrowser.upload.finish", "filebrowser.upload.cancel", "filebrowser.upload.resume"]
 
 [ui]
 dir = "ui"

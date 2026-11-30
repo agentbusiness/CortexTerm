@@ -10,10 +10,10 @@ interface Listing { home: string; path: string; parent: string | null; entries: 
 interface Location { path: string; hidden: boolean }
 interface Transfer {
   id: string; node: string; direction: 'upload' | 'download'; directory: string; revision: number;
-  state: 'choosing' | 'running' | 'done' | 'cancelled' | 'error';
+  state: 'choosing' | 'running' | 'reconnecting' | 'done' | 'cancelled' | 'error';
   name: string; completed: number; files: number; bytes: number; total: number; error: string; saved: string;
 }
-const active = (transfer: Transfer | null) => transfer?.state === 'choosing' || transfer?.state === 'running';
+const active = (transfer: Transfer | null) => transfer?.state === 'choosing' || transfer?.state === 'running' || transfer?.state === 'reconnecting';
 function size(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   const units = ['KB', 'MB', 'GB', 'TB'];
@@ -168,8 +168,9 @@ function Files() {
       <span className="fb-grow" />
       <button type="button" className="fb-text-control" onClick={() => refresh((value) => value + 1)} disabled={loading}>REFRESH</button>
     </div>
-    <label className="fb-hidden"><input type="checkbox" checked={location.hidden}
-      onChange={(event) => setLocations((current) => ({ ...current, [node]: { path: location.path, hidden: event.target.checked } }))} />SHOW HIDDEN FILES</label>
+    <div className="fb-hidden"><button type="button" className="sw" aria-pressed={location.hidden} aria-labelledby="fb-hidden-label"
+      onClick={() => setLocations((current) => ({ ...current, [node]: { path: location.path, hidden: !location.hidden } }))} />
+      <span id="fb-hidden-label">SHOW HIDDEN FILES</span></div>
     {problem && <div className="fb-message fb-error" role="alert"><p>{problem}</p>
       <button type="button" className="fb-text-control" onClick={() => refresh((value) => value + 1)}>TRY AGAIN</button>
       {location.path !== '~' && <button type="button" className="fb-text-control" onClick={() => navigate('~')}>HOME</button>}
@@ -201,12 +202,13 @@ function Files() {
     {listing && !loading && <p className="fb-count">{listing.entries.length} ITEM{listing.entries.length === 1 ? '' : 'S'}<span className="fb-grow" />{file ? file.name : 'HOME-ROOTED'}</p>}
     {transfer && <div className={`fb-transfer${transfer.state === 'error' ? ' fb-error' : ''}`} aria-live="polite">
       <div className="fb-transfer-head"><span>{transfer.state === 'choosing' ? 'CHOOSE LOCAL FILE' : transfer.state === 'running' ? transfer.direction === 'upload' ? 'UPLOADING' : 'DOWNLOADING'
-        : transfer.state === 'done' ? 'TRANSFER COMPLETE' : transfer.state === 'cancelled' ? 'TRANSFER CANCELLED' : 'TRANSFER FAILED'}</span>
+        : transfer.state === 'reconnecting' ? 'RECONNECTING' : transfer.state === 'done' ? 'TRANSFER COMPLETE' : transfer.state === 'cancelled' ? 'TRANSFER CANCELLED' : 'TRANSFER FAILED'}</span>
         <span className="fb-grow" />{active(transfer) && <button type="button" className="fb-text-control" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? 'CANCELLING…' : 'CANCEL'}</button>}</div>
       {transfer.name && <p className="fb-transfer-name">{transfer.name}</p>}
       {transfer.direction === 'upload' && <p className="fb-transfer-detail">TO {listing ? transfer.directory.replace(listing.home, '~') : transfer.directory}</p>}
-      {transfer.state === 'running' && <><progress max={transfer.total || 1} value={transfer.bytes} aria-label="File transfer progress" />
+      {(transfer.state === 'running' || transfer.state === 'reconnecting') && <><progress max={transfer.total || 1} value={transfer.bytes} aria-label="File transfer progress" />
         <p className="fb-transfer-detail">{size(transfer.bytes)} / {size(transfer.total)} · {percent}%{transfer.files > 1 ? ` · FILE ${Math.min(transfer.completed + 1, transfer.files)} OF ${transfer.files}` : ''}</p></>}
+      {transfer.state === 'reconnecting' && <p className="fb-transfer-detail">CONNECTION LOST · RETRYING FOR UP TO 4 MIN</p>}
       {transfer.state === 'done' && <p className="fb-transfer-detail">{transfer.completed} FILE{transfer.completed === 1 ? '' : 'S'} {transfer.direction === 'upload' ? 'UPLOADED' : 'DOWNLOADED'}</p>}
       {transfer.error && <p className="fb-message" role="alert">{transfer.error}{transfer.completed ? ` ${transfer.completed} file(s) already transferred.` : ''}</p>}
       {transfer.saved && transfer.state === 'done' && host.shell && <button type="button" className="fb-text-control" onClick={() => void host.shell!.reveal(transfer.saved).then((error) => { if (error) setProblem(error); })}>SHOW IN FOLDER</button>}

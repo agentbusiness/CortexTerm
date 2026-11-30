@@ -1,6 +1,6 @@
 //! File Browser owns filesystem access; the window only hosts its UI slot.
 use base64::Engine;
-use cc_protocol::contracts::filebrowser::{self as wire, Chunk, Entry, ListParams, Listing, ReadParams, Saved, Transfer, UploadStart, UploadWrite, methods};
+use cc_protocol::contracts::filebrowser::{self as wire, Chunk, Entry, ListParams, Listing, ReadParams, Received, Saved, Transfer, UploadStart, UploadWrite, methods};
 use cc_protocol::contracts::lifecycle::{Hello, ProbeCheck, ProbeReport};
 use cc_protocol::{BoxFuture, Call, Ctx, Plugin, RpcError, parse_params, run_plugin, to_value};
 use serde_json::{Value, json};
@@ -344,6 +344,15 @@ impl Browser {
                     path: upload.path.to_string_lossy().into_owned(),
                     bytes: upload.written,
                 })
+            }
+            methods::UPLOAD_RESUME => {
+                let p: Transfer = parse_params(params)?;
+                let mut uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+                let upload = uploads
+                    .get_mut(&p.id)
+                    .ok_or_else(|| RpcError::new("not_found", "upload expired or was cancelled; upload it again"))?;
+                upload.touched = Instant::now();
+                to_value(&Received { bytes: upload.written })
             }
             methods::UPLOAD_CANCEL => {
                 let p: Transfer = parse_params(params)?;
