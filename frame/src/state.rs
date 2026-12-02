@@ -11,8 +11,9 @@
 use crate::store::{Op, Outbox};
 use cc_protocol::contracts::frame::{
     ProjectDeleted,
-    flows, Project, Session, SessionCreateParams, SessionStatus, SessionUpdateParams, UiStateDocument,
+    Project, Session, SessionCreateParams, SessionStatus, SessionUpdateParams, UiStateDocument,
 };
+use cc_protocol::contracts::own::flows as own_flows;
 use cc_protocol::contracts::now_ms;
 use cc_protocol::RpcError;
 use sha2::{Digest, Sha256};
@@ -107,6 +108,13 @@ impl StateStore {
                 Err(error) => tracing::warn!(path = %self.legacy.display(), %error, "cannot remove the frame's old copy of the records"),
             }
         }
+        // A record that names no flow (one from before flows were named) is CortexTerm's own.
+        for project in inner.projects.values_mut().filter(|project| project.flows.is_empty()) {
+            project.flows = own_flows::default_flows();
+        }
+        for session in inner.sessions.values_mut().filter(|session| session.flow.is_empty()) {
+            session.flow = own_flows::default_flow();
+        }
         drop(inner);
         if let Some(document) = ui_state {
             let mut state = self.ui_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -170,7 +178,7 @@ impl StateStore {
                 return Err(RpcError::invalid_params(format!("the project {} does not take the {flow} flow (it takes: {})", project.name, project.flows.join(", "))));
             }
             Some(flow) => flow,
-            None => parent_flow.filter(|flow| project.flows.contains(flow)).or_else(|| project.flows.first().cloned()).unwrap_or_else(flows::default_flow),
+            None => parent_flow.filter(|flow| project.flows.contains(flow)).or_else(|| project.flows.first().cloned()).unwrap_or_else(own_flows::default_flow),
         };
         let now = now_ms();
         let session = Session {

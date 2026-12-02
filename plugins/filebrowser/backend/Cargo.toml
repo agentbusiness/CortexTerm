@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 cc-protocol = { path = "../../../protocol", features = ["filebrowser"] }
-cc-stats-kit = { path = "../../../stats-kit" }
+cortex-stats-kit = { git = "https://github.com/agentbusiness/CortexMeshStandard", tag = "v1.1.5" }
 serde_json = "1.0.149"
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 base64 = "0.22"

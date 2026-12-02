@@ -79,7 +79,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "cc-protocol",
- "cc-stats-kit",
+ "cortex-stats-kit",
  "libc",
  "plist",
  "rayon",
@@ -97,26 +97,13 @@ dependencies = [
 name = "cc-protocol"
 version = "1.0.0"
 dependencies = [
+ "cortex-protocol",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
- "uuid",
-]
-
-[[package]]
-name = "cc-stats-kit"
-version = "0.1.0"
-dependencies = [
- "cc-protocol",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -137,6 +124,35 @@ name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
+name = "cortex-protocol"
+version = "1.1.0"
+source = "git+https://github.com/agentbusiness/CortexMeshStandard?tag=v1.1.0#6d15331ac19c6c955ab00bd408a14642a37ff2a8"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "cortex-stats-kit"
+version = "1.1.0"
+source = "git+https://github.com/agentbusiness/CortexMeshStandard?tag=v1.1.0#6d15331ac19c6c955ab00bd408a14642a37ff2a8"
+dependencies = [
+ "cortex-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "cpufeatures"

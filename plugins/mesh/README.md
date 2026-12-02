@@ -127,3 +127,15 @@ Mesh 0.1.18 (source update; not built or released): each joined computer has a *
 showing **CortexCode** or **CortexTerm** from its capability card's existing `software` field.
 An unavailable card shows `unknown`; other software names are shown as reported. This display
 change is mirrored in both apps; the wire contract is unchanged.
+
+## Sharing on the mesh (2026-11-30, standard change)
+
+The same files as CortexCode's mesh: share roles (`shares.rs`: `mesh.share.*`; a scope shared
+explicitly is reached by its roles, the one way `edit` crosses computers), following a member's
+shared services and presence (`mesh.follow`, `mesh.unfollow`, `mesh.presence.send`, topic
+`mesh.presence`), guest links and sites on the share gateway (`gateway.rs`: `mesh.guest.*`,
+`mesh.site.*`, `cortex/gateway/1`), files and container images as streams (`files.rs`,
+`images.rs`: `mesh.file.send`, `mesh.image.push`), and `cortex/preview/1` (`forward.rs`). CortexTerm
+has no preview plugin: every `cortex/preview/1` stream is refused with "this computer shares no
+running apps", and `mesh.preview.list` lists the running apps CortexCode members share. Its card
+shows no picture model (no image plugin). Full entry: `docs/PLAN.md`, the 2026-11-30 entry.

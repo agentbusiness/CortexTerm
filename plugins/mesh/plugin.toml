@@ -6,7 +6,7 @@
 [plugin]
 id = "mesh"
 name = "Mesh"
-version = "0.1.44"
+version = "0.1.45"
 description = "This person's CortexTerm instances linked together: pairing with a short code, a signed membership, encrypted connections over the local network or a relay, capability cards, and borrowing a member's model or hands through the frame's own contracts."
 license = "UNLICENSED"
 platforms = ["macos", "linux"]
@@ -23,10 +23,16 @@ provides = [
   "mesh.status", "mesh.pair.start", "mesh.pair.join", "mesh.pair.cancel", "mesh.members", "mesh.revoke",
   "mesh.leave", "mesh.name", "mesh.card", "mesh.peers", "mesh.call", "mesh.place", "mesh.place.end",
   "mesh.capacity", "mesh.projects", "mesh.link", "mesh.claim", "mesh.release", "mesh.reserve",
+  "mesh.lend", "mesh.allow", "mesh.services", "mesh.service.call",
+  "mesh.share.set", "mesh.share.revoke", "mesh.share.list",
+  "mesh.preview.list", "mesh.preview.open", "mesh.preview.close",
+  "mesh.follow", "mesh.unfollow", "mesh.presence.send",
+  "mesh.guest.invite", "mesh.guest.revoke", "mesh.guest.list",
+  "mesh.site.publish", "mesh.site.unpublish", "mesh.image.push", "mesh.file.send",
 ]
 subscribes = ["model.", "plugin.state", "plugin.swapped", "session.changed", "project.", "memory.knowledge.changed"]
-publishes = ["mesh.changed"]
-uses = ["frame.machine", "frame.plugins.list", "frame.project.list", "frame.session.list", "memory.knowledge.list", "memory.graph.machine", "memory.graph.put", "memory.graph.retire", "memory.graph.query", "memory.stream.append", "memory.stream.read", "memory.stream.topics", "memory.settings.get", "memory.settings.set", "model.info", "model.slots", "model.metrics", "agents.scheduler", "container.list"]
+publishes = ["mesh.changed", "mesh.presence"]
+uses = ["frame.machine", "frame.plugins.list", "frame.project.list", "frame.session.list", "memory.knowledge.list", "memory.graph.machine", "memory.graph.put", "memory.graph.retire", "memory.graph.query", "memory.stream.append", "memory.stream.read", "memory.stream.topics", "memory.settings.get", "memory.settings.set", "model.info", "model.slots", "model.metrics", "agents.scheduler", "container.list", "preview.get", "image.machine.get", "browser.open", "browser.navigate", "browser.close", "frame.subscribe"]
 
 # Defaults for the frame config's [plugin.config] table (the frame config's values win).
 [backend.config]
@@ -34,6 +40,16 @@ uses = ["frame.machine", "frame.plugins.list", "frame.project.list", "frame.sess
 # networks. Empty: the built-in relay (relay.athlera.ai). A company with its own iroh relay lists
 # its URL here, and it is used in place of the built-in one. n0's public relays are never used.
 relays = []
+# The share gateway (CortexCode's `gateway/`): its key, and optionally its address as an
+# invitation's ticket. Empty: no gateway is set up yet (verified = "").
+gateway = ""
+gateway_addr = ""
+# The loopback port that serves members' running apps here. 0: the built-in 41380.
+preview_port = 0
+# A server node only: the invitation it joins with by itself, and the method prefixes its members
+# may call there as its own window would. Empty on a person's computer.
+join = ""
+serve_members = []
 
 # UI packages: one npm workspace rooted at ui/ (own package-lock.json); each package builds
 # <dir>/dist with manifest.json {id, version, slot, entry, css}, which the frame serves.

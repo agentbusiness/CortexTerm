@@ -29,7 +29,7 @@ use crate::store::{self, Store};
 use cc_protocol::contracts::service::{self as svc, Audience, Caller, CommandEnded, CommandMatched, Job, NeedsApproval, Share, ShareList, SharedMethod};
 use cc_protocol::contracts::terminal::{CommandRunParams, Run, RunOutputParams, topics};
 use cc_protocol::{Ctx, ItemSink, RpcError, codes};
-use cc_sandbox_kit::sandbox::Policy;
+use cortex_sandbox_kit::sandbox::Policy;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};

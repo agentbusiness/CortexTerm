@@ -5,50 +5,48 @@ edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.94"
 publish = false
-description = "Cortex Plugin Protocol: framing, RPC connection, plugin runtime and the versioned category contracts shared by the CortexTerm frame and every plugin."
+description = "CortexTerm's own contracts and helpers beside the mesh standard's (`cortex-protocol`, re-exported whole)."
 
 # Standalone: every plugin is its own workspace and depends on this crate by path.
 [workspace]
 
 # `preserve_order`: JSON objects keep their key order through parse and serialize (serde_json's
 # feature of the same name), so a request relayed through the frame reaches its plugin with its
-# properties in the order the caller wrote them (a JSON schema whose property order matters to a
-# model, for example). The frame enables it; a plugin that builds or reads order-sensitive JSON
-# enables it too. Opt-in rather than default because it applies to every crate in a build: it makes
-# `serde_json::Value` (and so `RpcError`) larger, which plugins that do not need it should not pay.
+# properties in the order the caller wrote them. Opt-in: it makes every `serde_json::Value` larger.
 [features]
-preserve_order = ["serde_json/preserve_order"]
+preserve_order = ["cortex-protocol/preserve_order", "serde_json/preserve_order"]
 # The plugin contracts and shared helpers (src/contracts/mod.rs): a crate names the ones it uses.
-# The frame's interface (frame, lifecycle, records) is always built.
+# A feature naming a contract of the mesh standard enables it in `cortex-protocol`.
 agents = ["chatflow", "memory"]
 browser = []
 chatflow = []
 cleanup = []
 container = []
 filebrowser = []
-frontier = []
+frontier = ["cortex-protocol/frontier"]
 lang = []
-memory = []
-mesh = ["frontier", "model", "service"]
-model = []
+memory = ["cortex-protocol/graph"]
+mesh = ["cortex-protocol/mesh", "frontier", "model", "service"]
+model = ["cortex-protocol/model"]
 notify = []
-reports = []
+reports = ["cortex-protocol/reports"]
 research = []
-service = []
+service = ["cortex-protocol/service"]
 skills = ["lang", "memory"]
 source = []
 system = ["service"]
 terminal = ["service"]
-tools = ["model"]
+tools = ["model", "cortex-protocol/sandbox"]
 update = []
 vcs = []
 checks = ["memory"]
 hashline = []
-host = []
+host = ["cortex-protocol/host"]
 release = []
 stored = ["memory"]
 
 [dependencies]
+cortex-protocol = { git = "https://github.com/agentbusiness/CortexMeshStandard", tag = "v1.1.5" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 tokio = { version = "1.53", features = ["net", "io-util", "sync", "rt", "macros", "time"] }

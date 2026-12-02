@@ -68,18 +68,9 @@ pub mod methods {
     pub const TIMELINE_DIFF: &str = "tools.timeline.diff";
 }
 
-/// Approval classes beyond the ask-mode action classes.
-pub mod approval_classes {
-    /// `write_outside:<absolute dir or file>`: commands of the session may write there although it is
-    /// outside the write sandbox (workspace, CORTEX_HOME, temp dirs, package caches, the session's
-    /// Python venv). Implied by an ask-mode deletion/overwrite outside the workspace; granted by
-    /// `tools.approve`.
-    pub const WRITE_OUTSIDE_PREFIX: &str = "write_outside:";
-    /// `lift:<command>`: that command runs without the write sandbox (writes anywhere, and the
-    /// network, an offline workspace's too). Asked for by the model with a `run`
-    /// call's `permission`, in every mode; granted by `tools.approve`.
-    pub const LIFT_PREFIX: &str = "lift:";
-}
+/// Approval classes beyond the ask-mode action classes (`write_outside:<path>`, `lift:<command>`):
+/// the mesh standard's, which the write sandbox grants.
+pub use crate::contracts::sandbox::approval_classes;
 
 pub mod topics {
     /// `{job_id, session_id, state, exit_code?}` when a background job ends or matches its wake rule.

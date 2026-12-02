@@ -1925,7 +1925,7 @@ impl Plugin for SystemPlugin {
 }
 
 fn main() {
-    cc_stats_kit::start("CORTEX_LOG", "warn", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    cortex_stats_kit::start("CORTEX_LOG", "warn", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     keys::import_files();
     protection::keys_changed(&keys::status());
     std::thread::spawn(malware::check_keys);

@@ -5,7 +5,8 @@
 use crate::{context, flow::Flow, replay, security};
 use cc_protocol::contracts::frame::{JournalEntry, JournalReadResult, SessionListResult, kinds};
 use cc_protocol::contracts::memory::{KnowledgeItem, KnowledgeListResult, KnowledgeSearchResult, StreamReadResult, methods as memory};
-use cc_protocol::contracts::model::{ChatMessage, ChatParams, ChatResult, CountResult, Priority, Sampling, Thinking, methods as model_methods, tags};
+use cc_protocol::contracts::model::{ChatMessage, ChatParams, ChatResult, CountResult, Priority, Sampling, Thinking, methods as model_methods};
+use cc_protocol::contracts::own::tags;
 use cc_protocol::contracts::{mesh::methods as mesh, now_ms};
 use cc_protocol::{RpcError, codes, parse_params};
 use serde::{Deserialize, Serialize};

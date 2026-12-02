@@ -393,7 +393,7 @@ impl Plugin for FileBrowser {
 
 #[tokio::main]
 async fn main() {
-    cc_stats_kit::start("CORTEX_LOG", "info", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    cortex_stats_kit::start("CORTEX_LOG", "info", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let root = match Root::new() {
         Ok(root) => root,
         Err(error) => {

@@ -80,6 +80,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 name = "cc-protocol"
 version = "1.0.0"
 dependencies = [
+ "cortex-protocol",
  "serde",
  "serde_json",
  "thiserror",
@@ -153,6 +154,20 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "cortex-protocol"
+version = "1.1.0"
+source = "git+https://github.com/agentbusiness/CortexMeshStandard?tag=v1.1.0#6d15331ac19c6c955ab00bd408a14642a37ff2a8"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

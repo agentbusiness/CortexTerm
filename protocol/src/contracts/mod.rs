@@ -1,4 +1,5 @@
-//! Versioned category contracts (CPP/1).
+//! Versioned category contracts (CPP/1): the mesh standard's (`cortex_protocol::contracts`,
+//! re-exported whole) and CortexTerm's own.
 //!
 //! A contract is `<category>@<major>`. A plugin declares exactly one category and contract in its
 //! hello; the frame routes every method named `<category>.<verb>` to the active plugin of that
@@ -9,9 +10,10 @@
 //! is a feature of this crate that a crate names when it uses the contract (`features = ["vcs"]`),
 //! so a plugin builds with, and is released for, only the contracts it uses.
 
-pub mod frame;
-pub mod lifecycle;
-pub mod records;
+pub use cortex_protocol::contracts::*;
+
+/// What CortexTerm declares as its own: its flow, its model tags, its picture lending.
+pub mod own;
 
 #[cfg(feature = "agents")]
 pub mod agents;
@@ -25,24 +27,14 @@ pub mod cleanup;
 pub mod container;
 #[cfg(feature = "filebrowser")]
 pub mod filebrowser;
-#[cfg(feature = "frontier")]
-pub mod frontier;
 #[cfg(feature = "lang")]
 pub mod lang;
 #[cfg(feature = "memory")]
 pub mod memory;
-#[cfg(feature = "mesh")]
-pub mod mesh;
-#[cfg(feature = "model")]
-pub mod model;
 #[cfg(feature = "notify")]
 pub mod notify;
-#[cfg(feature = "reports")]
-pub mod reports;
 #[cfg(feature = "research")]
 pub mod research;
-#[cfg(feature = "service")]
-pub mod service;
 #[cfg(feature = "skills")]
 pub mod skills;
 #[cfg(feature = "source")]
@@ -80,41 +72,9 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("cleanup", "cleanup@1"),
 ];
 
-/// Families: any number of plugins, each in its own category `<family>-<name>` (lowercase letters,
-/// digits and `-`), all speaking the family's contract. One language plugin per language:
-/// `lang-rust`, `lang-go`, ... all serve `lang@1`; one skills plugin per body of know-how:
-/// `skills-engineering`, ... all serve `skills@1`. One chat flow per way of working:
-/// `chatflow-coding`, later `chatflow-office`, ... all serve `chatflow@1` ([`frame::flows`]).
-pub const FAMILIES: &[(&str, &str)] = &[("lang", "lang@1"), ("skills", "skills@1"), ("chatflow", "chatflow@1")];
-
 /// The contract a category speaks (`vcs` -> `vcs@1`, `lang-go` -> `lang@1`), None when unknown.
 pub fn contract_of(category: &str) -> Option<&'static str> {
-    if let Some((_, contract)) = CATEGORIES.iter().find(|(known, _)| *known == category) {
-        return Some(contract);
-    }
-    FAMILIES.iter().find_map(|(family, contract)| {
-        let name = category.strip_prefix(family)?.strip_prefix('-')?;
-        let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        valid.then_some(*contract)
-    })
-}
-
-/// The family of a category in one (`lang-go` -> `lang`), None for a single category.
-pub fn family_of(category: &str) -> Option<&'static str> {
-    FAMILIES.iter().map(|(family, _)| *family).find(|family| category.strip_prefix(family).is_some_and(|rest| rest.starts_with('-')))
-}
-
-/// Category of a method name (`model.chat` -> `model`).
-pub fn category_of(method: &str) -> &str {
-    method.split('.').next().unwrap_or(method)
-}
-
-/// Milliseconds since the Unix epoch.
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
+    CATEGORIES.iter().find(|(known, _)| *known == category).map(|(_, contract)| *contract).or_else(|| family_contract_of(category))
 }
 
 #[cfg(any(feature = "lang", feature = "memory"))]
