@@ -127,8 +127,8 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "cortex-protocol"
-version = "1.1.0"
-source = "git+https://github.com/agentbusiness/CortexMeshStandard?tag=v1.1.0#6d15331ac19c6c955ab00bd408a14642a37ff2a8"
+version = "1.1.5"
+source = "git+https://github.com/agentbusiness/CortexMeshStandard?tag=v1.1.5#e0277d41830a247df7f13e30ba4029d351fc7a04"
 dependencies = [
  "serde",
  "serde_json",
@@ -141,8 +141,8 @@ dependencies = [
 
 [[package]]
 name = "cortex-stats-kit"
-version = "1.1.0"
-source = "git+https://github.com/agentbusiness/CortexMeshStandard?tag=v1.1.0#6d15331ac19c6c955ab00bd408a14642a37ff2a8"
+version = "1.1.5"
+source = "git+https://github.com/agentbusiness/CortexMeshStandard?tag=v1.1.5#e0277d41830a247df7f13e30ba4029d351fc7a04"
 dependencies = [
  "cortex-protocol",
  "serde",
