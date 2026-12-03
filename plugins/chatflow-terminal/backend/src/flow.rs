@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-pub const VERBS: &[&str] = &["turn", "cancel", "state", "running", "prewarm", "model"];
+pub const VERBS: &[&str] = &["turn", "cancel", "state", "running", "prewarm", "model", "accept", "comparison", "pane"];
 
 /// Topic: the model the last turn's calls went to changed (`{tag, model, place, via}`).
 pub const MODEL_TOPIC: &str = "chatflow-terminal.model";
@@ -68,12 +68,15 @@ struct History {
     messages: Vec<ChatMessage>,
     previous: Option<String>,
     skipped: Option<String>,
+    request: Option<crate::task::Request>,
 }
 
 /// One earlier check, short: the command, how it ended and the start of its output.
 fn check_line(data: &Value) -> String {
     let command = data["command"].as_str().unwrap_or("").trim();
-    let outcome = if data["refused"] == true { "not run".to_owned() } else { data["exit_code"].as_i64().map_or("stopped".to_owned(), |code| format!("exit {code}")) };
+    let outcome = if data["refused"] == true { "not run".to_owned() } else if data["tool"] == "observe" {
+        "observed".to_owned()
+    } else { data["exit_code"].as_i64().map_or("stopped".to_owned(), |code| format!("exit {code}")) };
     let output = data["output"].as_str().unwrap_or("").lines().map(str::trim).filter(|line| !line.is_empty()).take(3).collect::<Vec<_>>().join(" | ");
     let line = format!("- `{command}` ({outcome}): {output}");
     match line.char_indices().nth(HISTORY_CHECK_CHARS) {
@@ -93,6 +96,9 @@ fn terminal_thinking() -> Thinking {
     Thinking { enabled: true, effort: Some("low".into()), budget_tokens: Some(THINKING_TOKENS) }
 }
 
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct TraceSelection { id: String, from: u64, to: u64 }
+
 /// What the window sends: the chatflow `turn` fields plus the terminal the question is about.
 #[derive(Debug, Deserialize)]
 struct TurnInput {
@@ -109,15 +115,41 @@ struct TurnInput {
     /// A failed shell Run, offered by the window without interrupting a person's question.
     #[serde(default)]
     automatic: bool,
+    #[serde(default)]
+    reply_to: Option<String>,
+    #[serde(default)]
+    display_term_id: Option<String>,
+    #[serde(default)]
+    target_line: Option<u64>,
+    /// Observations assembled by the workbench, kept apart from the person's instructions.
+    #[serde(default)]
+    observation: String,
+    #[serde(default)]
+    evidence_only: bool,
+    #[serde(default)]
+    fresh: bool,
+    #[serde(default)]
+    watch_id: Option<uuid::Uuid>,
+    #[serde(skip)]
+    resume_watch: bool,
+    #[serde(default)]
+    trace_selection: Option<TraceSelection>,
+    #[serde(skip)]
+    verify_with: Option<crate::task::Verification>,
     #[serde(skip)]
     continuing: Option<String>,
 }
 
-/// A proposal follows the next command the person runs in that shell, including an edited one.
+/// A proposal follows the Run identity assigned when the person submits its reviewed command.
 struct Followup {
+    term: String,
     session: String,
     turn_id: String,
     question: String,
+    command: String,
+    verification: String,
+    verify_with: Option<crate::task::Verification>,
+    display_term_id: Option<String>,
     command_id: Option<String>,
     /// The commands already run for this request, in order, with their exit.
     tried: Vec<String>,
@@ -232,11 +264,23 @@ impl Flow {
     pub async fn dispatch(self: &Arc<Self>, verb: &str, params: Value) -> Result<Value, RpcError> {
         match verb {
             "turn" => {
-                let input: TurnInput = parse_params(params)?;
+                let mut input: TurnInput = parse_params(params)?;
                 if input.text.trim().is_empty() {
                     return Err(RpcError::invalid_params("the message is empty"));
                 }
-                let run_id = uuid::Uuid::new_v4().to_string();
+                let run_id = input.watch_id.unwrap_or_else(uuid::Uuid::new_v4).to_string();
+                if input.watch_id.is_some() {
+                    if !input.evidence_only || input.run_id.is_none() || input.term_id.is_none() {
+                        return Err(RpcError::invalid_params("watch needs a selected Run and an observation"));
+                    }
+                    let journal = self.ctx()?.call("frame.journal.read", json!({"session_id":input.session_id})).await?;
+                    let entries = journal["entries"].as_array().ok_or_else(|| RpcError::internal("watch journal unavailable"))?;
+                    input.resume_watch = entries.iter().any(|e| e["kind"] == kinds::USER_MESSAGE && e["data"]["run_id"] == run_id);
+                    if entries.iter().any(|e| e["kind"] == kinds::STATUS && e["data"]["run_id"] == run_id
+                        && matches!(e["data"]["state"].as_str(), Some("done" | "failed" | "cancelled"))) {
+                        return Ok(json!({"run_id":run_id}));
+                    }
+                }
                 let cancel = CancellationToken::new();
                 if input.automatic {
                     if input.intent != "fix" || input.term_id.is_none() || input.run_id.is_none() {
@@ -245,7 +289,7 @@ impl Flow {
                     let previous = {
                         let mut turns = self.turns.lock().map_err(|_| RpcError::internal("turn state unavailable"))?;
                         let command_id = input.run_id.as_ref().unwrap();
-                        let followed = turns.waiting.get(input.term_id.as_ref().unwrap()).filter(|pending| pending.command_id.as_ref() == Some(command_id));
+                        let followed = turns.waiting.values().find(|p| p.command_id.as_ref() == Some(command_id));
                         if let Some(pending) = followed {
                             return Ok(json!({"run_id": pending.turn_id, "queued_as_steer": false}));
                         }
@@ -280,8 +324,15 @@ impl Flow {
                     return Ok(json!({"run_id": run_id, "queued_as_steer": false}));
                 }
                 if let Ok(mut turns) = self.turns.lock() {
-                    turns.waiting.retain(|_, pending| pending.session != input.session_id);
-                    turns.latest.insert(input.session_id.clone(), run_id.clone());
+                    if input.watch_id.is_some() {
+                        if turns.active.get(&input.session_id).is_some_and(|r| r.run_id == run_id) { return Ok(json!({"run_id":run_id})); }
+                        if turns.active.contains_key(&input.session_id) {
+                            return Err(RpcError::new(codes::CONFLICT, "Conversation is busy"));
+                        }
+                    } else {
+                        turns.waiting.retain(|_, p| p.session != input.session_id || Some(&p.term) != input.term_id.as_ref() || p.command_id.is_some());
+                    }
+                    if input.watch_id.is_none() { turns.latest.insert(input.session_id.clone(), run_id.clone()); }
                     if let Some(previous) = turns.active.insert(input.session_id.clone(), Active { run_id: run_id.clone(), cancel: cancel.clone() }) {
                         // A new question replaces the one still being answered.
                         previous.cancel.cancel();
@@ -292,9 +343,16 @@ impl Flow {
                 tokio::spawn(async move { flow.run_turn(input, id, cancel).await });
                 Ok(serde_json::to_value(TurnResult { run_id, queued_as_steer: false }).unwrap_or(Value::Null))
             }
+            "pane" => crate::observe::pane(self, &params).await,
+            "comparison" => crate::comparison::selection(self, params["run_id"].as_str().unwrap_or("")).await,
+            "accept" => self.accept(&params).await,
             "cancel" => {
                 let session = session_of(&params)?;
                 if let Ok(mut turns) = self.turns.lock() {
+                    if let Some(expected) = params["run_id"].as_str() {
+                        if let Some(run) = turns.active.get(&session).filter(|r| r.run_id == expected) { run.cancel.cancel(); }
+                        return Ok(json!({"cancelled":true}));
+                    }
                     if let Some(run) = turns.active.get(&session) {
                         run.cancel.cancel();
                     }
@@ -325,29 +383,24 @@ impl Flow {
         let Ok(run) = serde_json::from_value::<Run>(data) else { return };
         let pending = {
             let Ok(mut turns) = self.turns.lock() else { return };
-            let Some(pending) = turns.waiting.get_mut(&run.term_id) else { return };
+            let Some(pending) = turns.waiting.values().find(|p| p.term == run.term_id && p.command_id.as_deref() == Some(&run.id)) else { return };
+            let turn_id = pending.turn_id.clone();
             if topic == topics::RUN_STARTED {
-                if pending.command_id.is_none() {
-                    pending.command_id = Some(run.id.clone());
-                    let flow = self.clone();
-                    let session = pending.session.clone();
-                    let turn_id = pending.turn_id.clone();
-                    let command_id = run.id.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = flow.journal(&session, kinds::NOTE, json!({
-                            "purpose": learning::BINDING, "run_id": turn_id, "command_id": command_id,
-                            "host_message": false, "text": ""
-                        })).await { tracing::warn!(%error, "proposal binding will be recovered from Run history"); }
-                    });
-                }
+                let flow = self.clone();
+                let session = pending.session.clone();
+                let turn = pending.turn_id.clone();
+                tokio::spawn(async move {
+                    let _ = flow.journal(&session, kinds::NOTE, json!({"purpose":learning::BINDING, "run_id":turn,
+                        "command_id":run.id, "host_message":false, "text":""})).await;
+                });
                 return;
             }
-            if topic != topics::RUN_FINISHED || run.ended.is_none() || pending.command_id.as_deref() != Some(&run.id) {
+            if topic != topics::RUN_FINISHED || run.ended.is_none() {
                 return;
             }
             turns.handled_runs.push_back(run.id.clone());
             if turns.handled_runs.len() > 128 { turns.handled_runs.pop_front(); }
-            turns.waiting.remove(&run.term_id)
+            turns.waiting.remove(&turn_id)
         };
         let Some(pending) = pending else { return };
         let flow = self.clone();
@@ -393,11 +446,21 @@ impl Flow {
             }
             let input = TurnInput {
                 session_id: pending.session,
-                text: format!("I ran `{}` ({outcome}). My original request: {}\n\n{}{earlier}Read this Run's recorded output, explain the result, and continue the discussion. Use inline code for quoted output. Only put a NEW command for me to run in a ```sh block; do not suggest the completed command again.", run.command, pending.question, recheck.map(|line| format!("{line}\n\n")).unwrap_or_default()),
+                text: format!("I ran `{}` ({outcome}). My original request: {}\n\n{}{earlier}Read this Run's recorded output, explain the result, and continue the discussion. Use inline code for quoted output. Use respond(kind=propose) only for a new action. Inspect the result against the original goal before claiming success.", run.command, pending.question, recheck.map(|line| format!("{line}\n\n")).unwrap_or_default()),
                 intent: if run.exit_code.is_some_and(|code| code != 0) { "fix" } else { "ask" }.into(),
                 term_id: Some(run.term_id),
                 run_id: Some(run.id),
                 automatic: false,
+                reply_to: Some(pending.turn_id),
+                display_term_id: pending.display_term_id,
+                target_line: None,
+                evidence_only: false,
+                fresh: false,
+                watch_id: None,
+                resume_watch: false,
+                trace_selection: None,
+                observation: format!("Verification requested before this action: {}. Inspect the observable result. A successful command alone does not establish that the goal was achieved.", pending.verification),
+                verify_with: pending.verify_with,
                 continuing: Some(pending.question),
             };
             flow.run_turn(input, run_id, cancel).await;
@@ -434,19 +497,19 @@ impl Flow {
     }
 
     /// One use of the best model on the mesh for the turn's call (`mesh.claim`, as CortexCode's
-    /// chat flow does): Qwen (`coding`) before Gemma (`office`), on this Mac first; the frame then
+    /// chat flow does), using the configured office tags. The frame then
     /// routes the session's model calls there. It waits while that model is busy. Without the mesh
     /// plugin the call runs on this app's model plugin. The claim states the prompt's size in
     /// tokens (`messages` and `tools` as the call sends them), so it books the shares of the
     /// model's context pool the call needs; 0 when the count fails (unknown).
-    async fn claim(&self, session: &str, messages: &[ChatMessage], tools: &[ToolSpec], cancel: &CancellationToken) -> Result<(), RpcError> {
+    async fn claim(&self, session: &str, messages: &[ChatMessage], tools: &[ToolSpec], cancel: &CancellationToken) -> Result<Option<Value>, RpcError> {
         let ctx = self.ctx()?;
         let tokens = match ctx.call(model_methods::COUNT, json!({"messages": messages, "tools": tools})).await.and_then(parse_params::<CountResult>) {
             Ok(counted) => counted.tokens,
             Err(_) => 0,
         };
         let params = json!({"kind": "model", "tags": [tags::OFFICE, tags::SMALL_OFFICE], "session_id": session, "foreground": true, "wait": true, "tokens": tokens});
-        let Ok(mut call) = ctx.call_stream(mesh_methods::CLAIM, params) else { return Ok(()) };
+        let Ok(mut call) = ctx.call_stream(mesh_methods::CLAIM, params) else { return Ok(self.note_used(None).await) };
         loop {
             tokio::select! {
                 item = call.next() => if item.is_none() { break },
@@ -463,15 +526,14 @@ impl Flow {
                 None
             }
         };
-        self.note_used(placement).await;
-        Ok(())
+        Ok(self.note_used(placement).await)
     }
 
     /// Keep and publish the model the turn's calls go to: its tag, its name, and where it runs
     /// (`local`: this app's own; `app`: another app on this computer, `via` names it; `computer`:
     /// another computer, `via` names it). All of it is what the claim and the cards declare.
-    async fn note_used(&self, placement: Option<Placement>) {
-        let Ok(ctx) = self.ctx() else { return };
+    async fn note_used(&self, placement: Option<Placement>) -> Option<Value> {
+        let ctx = self.ctx().ok()?;
         let ranked = |model_tags: &[String]| [tags::OFFICE, tags::SMALL_OFFICE].iter().find(|tag| model_tags.iter().any(|have| have == *tag)).map(|tag| (*tag).to_owned()).unwrap_or_default();
         let used = match placement.as_ref().and_then(|placement| placement.node.clone().map(|node| (node, placement))) {
             Some((node, placement)) => {
@@ -489,7 +551,7 @@ impl Flow {
                 json!({"tag": model.as_ref().map(|model| ranked(&model.tags)).unwrap_or_default(), "model": name, "place": if local { "app" } else { "computer" }, "via": via})
             }
             None => {
-                let Ok(info) = ctx.call(model_methods::INFO, json!({})).await.and_then(parse_params::<ModelInfo>) else { return };
+                let Ok(info) = ctx.call(model_methods::INFO, json!({})).await.and_then(parse_params::<ModelInfo>) else { return None };
                 let name = if info.variant.is_empty() { info.model_id.clone() } else { info.variant.clone() };
                 let borrowed = info.extra.get("source").and_then(Value::as_str) == Some("borrowed");
                 let via = info.extra.get("holder").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -504,8 +566,9 @@ impl Flow {
             _ => false,
         };
         if changed {
-            ctx.publish(MODEL_TOPIC, used);
+            ctx.publish(MODEL_TOPIC, used.clone());
         }
+        Some(used)
     }
 
     async fn turn(&self, input: &TurnInput, run_id: &str, cancel: &CancellationToken) -> Result<(), RpcError> {
@@ -514,10 +577,16 @@ impl Flow {
             "fix" | "explain" => input.intent.as_str(),
             _ => "ask",
         };
-        let history = self.history(session, input.term_id.as_deref()).await;
-        self.journal(session, kinds::USER_MESSAGE, json!({"text": input.text, "intent": intent, "term_id": input.term_id, "run_id": run_id, "target_run_id": input.run_id, "automatic": input.automatic, "continuing": input.continuing.is_some()})).await?;
+        let history = if input.fresh || (input.reply_to.is_none() && input.run_id.is_some()) { History::default() } else { self.history(session, input.term_id.as_deref(), input.reply_to.as_deref(), run_id).await };
+        if input.reply_to.is_some() && history.request.is_none() {
+            return Err(RpcError::invalid_params("The selected conversation is unavailable on this terminal."));
+        }
+        let observation = routing::bounded(&security::guard(&input.observation), 3600);
+        if !input.resume_watch {
+            self.journal(session, kinds::USER_MESSAGE, json!({"text": input.text, "intent": intent, "term_id": input.term_id, "display_term_id":input.display_term_id, "reply_to":input.reply_to, "goal_id":history.request.as_ref().map_or(run_id, |r| r.root.as_str()), "run_id": run_id, "target_run_id": input.run_id, "target_line":input.target_line, "trace_selection":input.trace_selection, "observation": crate::secrets::mask(&observation), "automatic": input.automatic, "continuing": input.continuing.is_some()})).await?;
+        }
         self.journal(session, kinds::STATUS, json!({"state": "running", "run_id": run_id})).await?;
-        if input.continuing.is_none() && let Some(subject) = security::subject_of(&input.text) {
+        if !input.evidence_only && input.continuing.is_none() && let Some(subject) = security::subject_of(&input.text) {
             return self.explain_security(input, subject, run_id, cancel).await;
         }
 
@@ -527,9 +596,27 @@ impl Flow {
         if security::about_security(&input.text) {
             self.phase(session, seq, "reading the terminal and the security sweep").await;
         }
-        let (facts, fact_guard) = self.facts(input, intent).await;
+        let (facts, fact_guard) = if !input.evidence_only {
+            self.facts(input, intent).await
+        } else if input.observation.is_empty() && let Some(id) = input.run_id.as_deref() {
+            let excerpt = security::guard(&crate::evidence::summary(self, id).await);
+            let guard = security::guarded_reasons(&excerpt);
+            (excerpt, guard)
+        } else {
+            (String::new(), None)
+        };
+        let verified = if let Some(check) = &input.verify_with {
+            let arguments = json!(check).to_string();
+            let evidence = tokio::select! {
+                result = crate::observe::call(self, &arguments) => security::guard(&result),
+                _ = cancel.cancelled() => return Err(RpcError::cancelled()),
+            };
+            self.journal(session, COMMAND_STEP, json!({"tool":"observe","command":format!("verify {} {}",check.kind,check.target),
+                "output":evidence,"running":false,"run_id":run_id})).await?;
+            evidence
+        } else { String::new() };
         self.phase(session, seq, "reading the skills").await;
-        let skills = self.skills().await;
+        let skills = if input.evidence_only { Vec::new() } else { self.skills().await };
         // A follow-up that names no task of its own ("answer my questions") keeps the last one's.
         let mut topic = input.continuing.clone().unwrap_or_else(|| input.text.clone());
         if input.continuing.is_none()
@@ -539,11 +626,13 @@ impl Flow {
             topic = format!("{previous}\n{topic}");
         }
         let skill_query = topic.as_str();
-        let (cwd, mut recalled) = self.recall_memory(input, intent, skill_query).await;
+        let (cwd, mut recalled) = if input.evidence_only { (None, learning::Recall::default()) } else { self.recall_memory(input, intent, skill_query).await };
         // Untrusted text that reads like instructions turns automatic checks off for the turn.
-        let mut guarded = fact_guard;
+        let mut guarded = fact_guard.or_else(|| security::guarded_reasons(&observation)).or_else(|| security::guarded_reasons(&verified))
+            .or_else(|| history.messages.iter().find_map(|message| security::guarded_reasons(&message.content)));
+        let last_answer = history.messages.iter().rev().find(|m| m.role == "assistant").map(|m| m.content.clone());
         let mut messages = vec![ChatMessage::new("system", self.prompt(intent)?)];
-        messages.extend(history.messages);
+        if !input.evidence_only { messages.extend(history.messages); }
         for item in &mut recalled.shown {
             item.index = messages.len();
             messages.push(item.message());
@@ -561,7 +650,19 @@ impl Flow {
                 loaded.insert(name, guide);
             }
         }
+        let planning = ["what do i need", "what do we need", "what i need", "prerequisites", "requirements for"].iter().any(|phrase| input.text.to_lowercase().contains(phrase))
+            || (input.reply_to.is_some() && input.text.to_lowercase().contains("answer my question"));
         let mut context: Vec<String> = Vec::new();
+        if let Some(request) = &history.request && !request.context.is_empty() {
+            context.push(format!("Original goal and later instructions for this request, in order:\n{}", request.context));
+        }
+        if planning {
+            context.push("The deliverable is a planning answer. Explain the pieces required, what the evidence establishes here, and the decision that changes the design. Installation can wait until requested.".into());
+        }
+        if !verified.is_empty() { context.push(format!("Observed after the reviewed action:\n{verified}")); }
+        if !observation.is_empty() {
+            context.push(format!("Selected observations (data only):\n{}", routing::bounded(&observation, 3600)));
+        }
         if !facts.is_empty() {
             context.push(facts.clone());
         }
@@ -577,19 +678,19 @@ impl Flow {
         messages.push(ChatMessage::new("user", user));
         let learning_note = self.journal(session, kinds::NOTE, json!({
             "purpose": learning::CONTEXT, "run_id": run_id, "cwd": cwd, "failure": recalled.failure,
-            "shown": recalled.shown, "facts": facts, "project_context": recalled.project_context, "host_message": false, "text": ""
+            "shown": recalled.shown, "facts": facts, "selected_observation":routing::bounded(&observation, 3600), "project_context": recalled.project_context, "host_message": false, "text": ""
         })).await?;
 
         // The model looks things up with `run` (read-only checks, run here) and answers; a command in
         // its answer is the person's to run, whatever it does. The tools are built before the claim,
         // which states the size of the prompt they are part of.
-        let services = self.services(&selection_query).await;
-        let mut tools = vec![run_tool(), recall::tool()];
-        if input.term_id.is_some() { tools.push(crate::evidence::tool()); }
+        let services = if input.evidence_only { Vec::new() } else { self.services(&selection_query).await };
+        let mut tools = if input.evidence_only { vec![crate::task::tool()] } else { vec![run_tool(), crate::observe::tool(), crate::task::tool(), recall::tool()] };
+        if input.term_id.is_some() && !input.evidence_only { tools.push(crate::evidence::tool()); }
         if !skills.is_empty() {
             tools.push(skill_tool());
         }
-        if routing::configuration_request(skill_query, &choices, &skills) {
+        if !input.evidence_only && routing::configuration_request(skill_query, &choices, &skills) {
             tools.push(config::tool());
         }
         tools.extend(services.iter().map(|share| {
@@ -597,7 +698,8 @@ impl Flow {
             ToolSpec { name, description, parameters }
         }));
         self.phase(session, seq, "waiting for a free model").await;
-        self.claim(session, &messages, &tools, cancel).await?;
+        let serving = self.claim(session, &messages, &tools, cancel).await?;
+        self.set(session, learning_note, "serving_model", json!(serving)).await?;
         let mut step = 0;
         let mut lookups = 0;
         let mut config_calls = 0;
@@ -605,12 +707,15 @@ impl Flow {
         let mut output_reads = 0;
         let mut rounds = 0;
         let mut seen: HashMap<String, String> = HashMap::new();
-        let wants_command = intent == "fix" || (input.continuing.is_none() && asks_for_command(&input.text));
+        let wants_command = input.continuing.is_none() && asks_for_command(&input.text);
+        let mut corrected = false;
         let mut last_request;
-        loop {
+        'investigation: loop {
             let available: Vec<ToolSpec> = tools.iter().filter(|tool| {
                 if guarded.is_some() || rounds >= MAX_TOOL_TURNS { return false; }
+                if input.evidence_only && !matches!(tool.name.as_str(), "respond" | "recorded_output") { return false; }
                 match tool.name.as_str() {
+                    "respond" => true,
                     "skill" => lookups < routing::MAX_LOOKUPS,
                     "config" => config_calls < MAX_CONFIG_CALLS,
                     "recall" => recalls < MAX_RECALLS,
@@ -624,54 +729,103 @@ impl Flow {
             last_request = messages.clone();
             rounds += 1;
             if calls.is_empty() {
-                let proposed = if intent == "fix" || input.continuing.is_some() { command_block(&text, true) } else { proposed_command(&text) };
-                let Some(command) = proposed else {
-                    // It offered to look, or said it cannot: the answer is yes, look.
-                    if step < MAX_CHECKS && checks_available && rounds < MAX_TOOL_TURNS && offers_to_look(&text) {
-                        step += 1;
-                        messages.push(ChatMessage::new("assistant", text));
-                        messages.push(ChatMessage::new("user", format!("Yes, look it up yourself now with `run`, then answer my message: \"{}\"", input.text.trim())));
-                        self.set(session, seq, "text", json!("")).await?;
-                        self.set(session, seq, "streaming", json!(true)).await?;
-                        continue;
-                    }
-                    break;
-                };
-                // A small model sometimes hands a check to the person instead of calling `run`: a
-                // read-only one runs all the same, unless they asked for the command itself.
-                let assessment = match &input.term_id {
-                    Some(term_id) => self.fact("terminal.assess", json!({"term_id": term_id, "input": command})).await,
-                    None => None,
-                };
-                let safe = assessment.as_ref().and_then(|a| a.get("safe")).and_then(Value::as_bool).unwrap_or(false);
-                // One that is not installed or cannot be proven read-only goes back to the model too.
-                let unprovable = assessment.as_ref().and_then(|a| a.get("risk")).and_then(Value::as_str) == Some("unknown");
-                if wants_command || guarded.is_some() || !(safe || unprovable) || step >= MAX_CHECKS || rounds >= MAX_TOOL_TURNS || seen.contains_key(&command) {
-                    self.propose(input, session, seq, run_id, &text, command).await?;
+                // Markdown is display only. Give a model that wrote out its intended action
+                // one opportunity to issue a real tool call. Plain explanations remain valid.
+                let repeated = input.reply_to.is_some() && last_answer.as_deref().is_some_and(|earlier| earlier.trim() == text.trim());
+                if repeated && corrected {
+                    self.set(session, seq, "text", json!("The previous approach produced the same answer. The open question remains unresolved.")).await?;
                     break;
                 }
-                step += 1;
-                let result = self.check(input, session, run_id, &command, cwd.as_deref(), cancel).await?;
-                guarded = guarded.or_else(|| security::guarded_reasons(&result));
-                seen.insert(command.clone(), result.clone());
-                messages.push(ChatMessage::new("assistant", text));
-                let said = if safe { format!("I ran it for you. {result}") } else { result.clone() };
-                messages.push(ChatMessage::new("user", format!("{said}\n\nNow answer my message: \"{}\"", input.text.trim())));
-                self.failure_memory(&command, &result, cwd.as_deref().unwrap_or(""), session, learning_note, &mut recalled, &mut messages).await;
-                self.set(session, seq, "text", json!("")).await?;
-                self.set(session, seq, "streaming", json!(true)).await?;
-                continue;
+                if repeated && !corrected {
+                    corrected = true;
+                    messages.push(ChatMessage::new("assistant", text));
+                    messages.push(ChatMessage::new("user", "That repeats the previous answer. Address my latest correction and answer the outstanding question."));
+                    self.set(session, seq, "text", json!("")).await?;
+                    continue;
+                }
+                if !corrected && checks_available && !planning && !wants_command
+                    && (offers_to_look(&text) || proposed_command(&text).is_some()) {
+                    corrected = true;
+                    messages.push(ChatMessage::new("assistant", text));
+                    messages.push(ChatMessage::new("user", "Use an available inspection tool for a diagnostic, or respond(kind=propose) for a change. Answer my actual request from what you observe."));
+                    self.set(session, seq, "text", json!("")).await?;
+                    continue;
+                }
+                if text.trim().is_empty() {
+                    self.set(session, seq, "text", json!("The model produced no answer within this turn. The checks above are the available evidence.")).await?;
+                }
+                break;
             }
             let mut said = ChatMessage::new("assistant", text);
             said.tool_calls = calls.clone();
             messages.push(said);
             let mut failed_checks = Vec::new();
             let mut config_proposal: Option<(String, String)> = None;
+            let single_call = calls.len() == 1;
             for call in calls {
                 if guarded.is_some() || !available.iter().any(|tool| tool.name == call.name) || config_proposal.is_some() {
                     let mut reply = ChatMessage::new("tool", "Not run: this tool is unavailable for this step. Answer from the evidence already shown.");
                     reply.tool_call_id = Some(call.id.clone());
                     reply.name = Some(call.name.clone());
+                    messages.push(reply);
+                    continue;
+                }
+                if call.name == "respond" {
+                    let response = crate::task::Response::parse(&call.arguments);
+                    let result = if !single_call {
+                        "Read the other tool results, then call respond on its own.".to_owned()
+                    } else if let Some(r) = response {
+                        let repeated = history.request.as_ref().is_some_and(|request| request.offered.iter().any(|old| crate::replay::same_command(old, &r.command)));
+                        if r.kind == "answer" && input.reply_to.is_some() && last_answer.as_deref().is_some_and(|last| last.trim() == r.text.trim()) {
+                            "This repeats the previous answer. Address the latest correction or state the concrete blocker.".into()
+                        } else if r.kind == "propose" && (planning || input.evidence_only) {
+                            "Answer the planning question and identify the remaining decisions.".into()
+                        } else if r.kind == "propose" && (repeated || history.skipped.as_deref().is_some_and(|last| crate::replay::same_command(last, &r.command))) && !wants_command {
+                            "This action was already offered for this goal. Answer the correction or inspect a different fact.".into()
+                        } else if r.kind == "propose" && !wants_command && step < MAX_CHECKS && input.term_id.is_some()
+                            && self.fact("terminal.assess", json!({"term_id":input.term_id,"input":r.command})).await.is_some_and(|a| a["safe"] == true) {
+                            if let Some(previous) = seen.get(&r.command) {
+                                format!("Already inspected. Use this evidence: {previous}")
+                            } else {
+                                step += 1;
+                                let result = self.check(input,session,run_id,&r.command,cwd.as_deref(),cancel).await?;
+                                seen.insert(r.command,result.clone());
+                                result
+                            }
+                        } else {
+                            self.set(session, seq, "text", json!(r.text)).await?;
+                            self.set(session, seq, "disposition", json!(r.kind)).await?;
+                            if r.kind == "propose" {
+                                self.propose(input,session,seq,run_id,&r.text,r.command,&r.verify,r.verify_with).await?;
+                            }
+                            break 'investigation;
+                        }
+                    } else { "Invalid response. Include kind and text; proposals also require command and verify.".into() };
+                    guarded = guarded.or_else(|| security::guarded_reasons(&result));
+                    let mut reply = ChatMessage::new("tool", result);
+                    reply.tool_call_id = Some(call.id);
+                    reply.name = Some(call.name);
+                    messages.push(reply);
+                    continue;
+                }
+                if call.name == "observe" {
+                    let key = format!("observe {}", call.arguments);
+                    let result = if let Some(previous) = seen.get(&key) { previous.clone() }
+                        else if step >= MAX_CHECKS { "Check limit reached.".into() }
+                        else {
+                            step += 1;
+                            let result = tokio::select! {
+                                result = crate::observe::call(self, &call.arguments) => security::guard(&result),
+                                _ = cancel.cancelled() => return Err(RpcError::cancelled()),
+                            };
+                            self.journal(session, COMMAND_STEP, json!({"tool":"observe","command":key,"output":result,"running":false,"run_id":run_id})).await?;
+                            seen.insert(key, result.clone());
+                            result
+                        };
+                    guarded = guarded.or_else(|| security::guarded_reasons(&result));
+                    let mut reply = ChatMessage::new("tool", result);
+                    reply.tool_call_id = Some(call.id);
+                    reply.name = Some(call.name);
                     messages.push(reply);
                     continue;
                 }
@@ -803,12 +957,12 @@ impl Flow {
                     messages.push(reply);
                     continue;
                 }
-                step += 1;
                 let command = serde_json::from_str::<Value>(&call.arguments).ok().and_then(|args| args.get("command").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default();
                 // The same check twice in a turn gets the first one's output.
                 let result = match seen.get(&command) {
                     Some(result) => result.clone(),
                     None => {
+                        step += 1;
                         let result = self.check(input, session, run_id, &command, cwd.as_deref(), cancel).await?;
                         seen.insert(command.clone(), result.clone());
                         result
@@ -827,7 +981,7 @@ impl Flow {
             if let Some((shown, command)) = config_proposal {
                 self.set(session, seq, "text", json!(shown)).await?;
                 self.set(session, seq, "streaming", json!(false)).await?;
-                self.propose(input, session, seq, run_id, &shown, command).await?;
+                self.propose(input, session, seq, run_id, &shown, command, "Validate the effective configuration and check service health", None).await?;
                 break;
             }
             if step >= MAX_CHECKS {
@@ -903,7 +1057,7 @@ impl Flow {
         if let Some(answer) = &evidence.answer {
             let seq = self.journal(session, kinds::ASSISTANT_MESSAGE, json!({"text": answer, "streaming": false, "run_id": run_id})).await?;
             if let Some(fix) = &evidence.fix {
-                self.propose(input, session, seq, run_id, answer, fix.clone()).await?;
+                self.propose(input, session, seq, run_id, answer, fix.clone(), "Recheck the original finding", None).await?;
             }
             self.journal(session, kinds::STATUS, json!({"state": "done", "run_id": run_id})).await?;
             return Ok(());
@@ -917,10 +1071,11 @@ impl Flow {
             messages.push(item.message());
         }
         messages.push(ChatMessage::new("user", user));
-        self.journal(session, kinds::NOTE, json!({"purpose": learning::CONTEXT, "run_id": run_id,
+        let learning_note = self.journal(session, kinds::NOTE, json!({"purpose": learning::CONTEXT, "run_id": run_id,
             "cwd": cwd, "failure": recalled.failure, "shown": recalled.shown, "facts": evidence.text(),
             "host_message": false, "text": ""})).await?;
-        self.claim(session, &messages, &[], cancel).await?;
+        let serving = self.claim(session, &messages, &[], cancel).await?;
+        self.set(session, learning_note, "serving_model", json!(serving)).await?;
         let seq = self.journal(session, kinds::ASSISTANT_MESSAGE, json!({"text": "", "streaming": true, "run_id": run_id})).await?;
         let params = ChatParams {
             messages,
@@ -997,7 +1152,7 @@ impl Flow {
         self.set(session, seq, "text", json!(text)).await?;
         self.set(session, seq, "streaming", json!(false)).await?;
         if let Some(fix) = &evidence.fix {
-            self.propose(input, session, seq, run_id, &text, fix.clone()).await?;
+            self.propose(input, session, seq, run_id, &text, fix.clone(), "Recheck the original finding", None).await?;
         }
         self.journal(session, kinds::STATUS, json!({"state": "done", "run_id": run_id})).await?;
         Ok(())
@@ -1124,7 +1279,53 @@ impl Flow {
     }
 
     /// A command in the answer, shown with Run / Edit (macOS gets the BSD form of a GNU-only one).
-    async fn propose(&self, input: &TurnInput, session: &str, seq: u64, run_id: &str, text: &str, command: String) -> Result<(), RpcError> {
+    async fn accept(&self, params: &Value) -> Result<Value, RpcError> {
+        let term = params["term_id"].as_str().ok_or_else(|| RpcError::invalid_params("missing terminal"))?;
+        let turn = params["turn_id"].as_str().ok_or_else(|| RpcError::invalid_params("missing turn"))?;
+        let session = session_of(params)?;
+        let pending_command = || -> Result<String, RpcError> {
+            let turns = self.turns.lock().map_err(|_| RpcError::internal("turn state unavailable"))?;
+            turns.waiting.get(turn).filter(|p| p.term == term && p.session == session && p.command_id.is_none())
+                .map(|p| p.command.clone()).ok_or_else(|| RpcError::new(codes::CONFLICT, "This offer is no longer pending. Use Edit to review it in the Line."))
+        };
+        let original = pending_command()?;
+        let command = params["command"].as_str().unwrap_or(&original);
+        let assessment = self.ctx()?.call("terminal.assess", json!({"term_id":term,"input":command})).await?;
+        let reviewed = &params["assessment"];
+        if assessment["risk"].as_str().is_none()
+            || ["text","kind","risk","safe","cwd","program","reasons","threats","matches"].iter().any(|key| assessment[*key] != reviewed[*key]) {
+            return Err(RpcError::new(codes::CONFLICT, "The command assessment changed. Review it in the Line."));
+        }
+        let id = self.ctx()?.call("terminal.proposal.reserve", json!({"term_id":term})).await?;
+        let id = id.as_str().ok_or_else(|| RpcError::internal("terminal returned no Run identity"))?;
+        {
+            let mut turns = self.turns.lock().map_err(|_| RpcError::internal("turn state unavailable"))?;
+            let pending = turns.waiting.get_mut(turn).filter(|p| p.term == term && p.session == session && p.command_id.is_none())
+                .ok_or_else(|| RpcError::new(codes::CONFLICT, "This proposal was superseded."))?;
+            pending.command_id = Some(id.to_owned());
+        }
+        let release = || {
+            if let Ok(mut turns) = self.turns.lock()
+                && let Some(p) = turns.waiting.get_mut(turn).filter(|p| p.command_id.as_deref() == Some(id)) {
+                p.command_id = None;
+            }
+        };
+        if let Err(error) = self.journal(&session, kinds::NOTE, json!({"purpose":"terminal_proposal_submission","run_id":turn,"command_id":id,
+            "origin":if command == original {"accepted"} else {"edited"},"host_message":false,"text":""})).await {
+            release();
+            return Err(error);
+        }
+        match self.ctx()?.call("terminal.proposal.submit", json!({"term_id":term,"command":command,"run_id":id})).await {
+            Err(error) if matches!(error.code.as_str(), codes::CONFLICT | codes::INVALID_PARAMS | codes::NOT_FOUND) => {
+                release();
+                Err(error)
+            }
+            Err(error) => Err(RpcError::new(&error.code, format!("Delivery is uncertain. Check the shell before retrying. {}", error.message))),
+            ok => ok,
+        }
+    }
+
+    async fn propose(&self, input: &TurnInput, session: &str, seq: u64, run_id: &str, text: &str, command: String, verification: &str, verify_with: Option<crate::task::Verification>) -> Result<(), RpcError> {
         let command = match bsd_form(&command) {
             Some((bsd, notes)) if std::env::consts::OS == "macos" => {
                 let shown = format!("{}\n\nOn macOS: {}.", text.replace(&command, &bsd), notes.join("; "));
@@ -1143,7 +1344,7 @@ impl Flow {
             Err(_) => Vec::new(),
         };
         // A loop: the command that just ran, offered again.
-        if tried.last().is_some_and(|last| last.starts_with(&format!("`{}` (", command.trim()))) {
+        if tried.iter().any(|last| last.starts_with(&format!("`{}` (", command.trim()))) {
             let shown = format!("{text}\n\n`{}` just ran; it is not offered again.", command.trim());
             self.set(session, seq, "text", json!(shown)).await?;
             return Ok(());
@@ -1152,9 +1353,10 @@ impl Flow {
             && let Ok(mut turns) = self.turns.lock()
             && turns.latest.get(session).is_some_and(|latest| latest == run_id)
         {
-            turns.waiting.insert(term_id.clone(), Followup { session: session.into(), turn_id: run_id.into(), question: input.continuing.clone().unwrap_or_else(|| input.text.clone()), command_id: None, tried });
+            turns.waiting.retain(|_, p| p.term != *term_id || p.command_id.is_some());
+            turns.waiting.insert(run_id.into(), Followup { term: term_id.clone(), session: session.into(), turn_id: run_id.into(), question: input.continuing.clone().unwrap_or_else(|| input.text.clone()), command: command.clone(), verification: verification.into(), verify_with: verify_with.clone(), display_term_id: input.display_term_id.clone(), command_id: None, tried });
         }
-        self.journal(session, COMMAND_PROPOSAL, json!({"command": command, "assessment": assessment, "run_id": run_id, "term_id": input.term_id})).await?;
+        self.journal(session, COMMAND_PROPOSAL, json!({"command": command, "assessment": assessment, "verification": verification, "verify_with":verify_with,"run_id": run_id, "term_id": input.term_id})).await?;
         Ok(())
     }
 
@@ -1173,7 +1375,7 @@ impl Flow {
             }
             share.methods.retain(|m| svc::access_of(&m.method) == Some(Access::Read));
             let (name, _, _) = svc::tool_of(&share);
-            if !share.methods.is_empty() && !matches!(name.as_str(), "run" | "skill" | "config" | "recall" | "recorded_output") && !out.iter().any(|existing| svc::tool_of(existing).0 == name) {
+            if !share.methods.is_empty() && !matches!(name.as_str(), "run" | "skill" | "config" | "recall" | "recorded_output" | "observe" | "respond") && !out.iter().any(|existing| svc::tool_of(existing).0 == name) {
                 out.push(share);
             }
         }
@@ -1264,6 +1466,9 @@ impl Flow {
         if command.trim().is_empty() {
             return Ok("Not run: give the command as {\"command\": \"...\"}.".into());
         }
+        if command.trim_start().starts_with("run ") {
+            return Ok("Malformed tool arguments: run is the tool name. Put only the actual command in the command field. No command was executed and no network access was checked.".into());
+        }
         let command = match bsd_form(command) {
             Some((bsd, _)) if std::env::consts::OS == "macos" => bsd,
             _ => command.to_owned(),
@@ -1278,7 +1483,7 @@ impl Flow {
             let why = if reasons.is_empty() { "it cannot be proven read-only".to_owned() } else { reasons.join(", ") };
             let refusal = match field("risk").as_str() {
                 Some("unknown") | None => format!("Not run: {why}. Try a different read-only command."),
-                _ => format!("Not run: {why}, so it is theirs to run. If they need it, put it in a ```sh block in your answer and explain it."),
+                _ => format!("Not run: {why}, so it is theirs to run. If they need it, use respond(kind=propose) with its effect and verification."),
             };
             self.journal(session, COMMAND_STEP, json!({"command": command, "tool": "run", "running": false,
                 "refused": true, "output": refusal, "run_id": run_id})).await?;
@@ -1300,7 +1505,7 @@ impl Flow {
         let outcome = match check.exit_code {
             Some(0) => "exit 0".to_owned(),
             Some(code) => format!("exit {code}"),
-            None => format!("stopped after {} s", CHECK_TIMEOUT.as_secs()),
+            None => format!("incomplete: stopped after {} s; missing results remain unknown", CHECK_TIMEOUT.as_secs()),
         };
         Ok(format!("`{command}` ({outcome}):\n{}", model_output(&check.output)))
     }
@@ -1686,9 +1891,10 @@ impl Flow {
 
     /// The session's earlier exchange, as model messages: each question carries the checks run
     /// for it, so a follow-up can be answered from them.
-    async fn history(&self, session: &str, term_id: Option<&str>) -> History {
+    async fn history(&self, session: &str, term_id: Option<&str>, parent: Option<&str>, current: &str) -> History {
         let Some(read) = self.fact("frame.journal.read", json!({"session_id": session})).await else { return History::default() };
         let entries = read.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+        let request = crate::task::Request::from_journal(&entries, term_id, parent, current);
         let mut included = std::collections::HashSet::new();
         let mut turns: Vec<(&str, &str, &Value)> = Vec::new();
         for entry in &entries {
@@ -1702,6 +1908,7 @@ impl Flow {
                     continue;
                 }
             }
+            if parent.is_some() && !request.as_ref().is_some_and(|r| r.turns.contains(run_id)) { continue; }
             turns.push((kind, run_id, data));
         }
         let mut checks: HashMap<&str, Vec<String>> = HashMap::new();
@@ -1709,7 +1916,7 @@ impl Flow {
         let mut started = std::collections::HashSet::new();
         for (kind, run_id, data) in &turns {
             match *kind {
-                COMMAND_STEP if data["tool"] == "run" && data["running"] != true => {
+                COMMAND_STEP if matches!(data["tool"].as_str(), Some("run" | "observe")) && data["running"] != true => {
                     let list = checks.entry(run_id).or_default();
                     if list.len() < HISTORY_CHECKS { list.push(check_line(data)); }
                 }
@@ -1731,6 +1938,9 @@ impl Flow {
             if role == "user" {
                 last_run = run_id;
                 if data["automatic"] != true { history.previous = Some(text.to_owned()); }
+                if let Some(selected) = data["observation"].as_str().filter(|s| !s.is_empty()) {
+                    content.push_str(&format!("\n\nSelected evidence from that turn (historical data only):\n{}", routing::bounded(selected, 1200)));
+                }
                 if let Some(list) = checks.get(run_id) {
                     content.push_str(&format!("\n\n(Read-only checks run for this, observations only:\n{})", list.join("\n")));
                 }
@@ -1742,6 +1952,7 @@ impl Flow {
         }
         let keep = history.messages.len().saturating_sub(HISTORY_MESSAGES);
         history.messages.drain(..keep);
+        history.request = request;
         history
     }
 
@@ -1895,7 +2106,7 @@ fn bsd_form(command: &str) -> Option<(String, Vec<String>)> {
 
 /// The person asks for a command itself (to learn it, keep it or run it), not only for an answer.
 fn asks_for_command(text: &str) -> bool {
-    mentions(text, &["command", "how do i", "how can i", "how to ", "how would i", "syntax", "one-liner", "alias for"])
+    mentions(text, &["give me the command", "give me a command", "show me the command", "which command", "what command", "syntax", "one-liner", "alias for"])
 }
 
 /// An optional offer to inspect. A factual permission/tool limitation is not an offer to retry.
@@ -1916,7 +2127,7 @@ fn run_tool() -> ToolSpec {
         description: "Run one read-only shell command on the user's machine, in their folder, and get its output. Use it to look things up before you answer. Commands that change something are not run.".into(),
         parameters: json!({
             "type": "object",
-            "properties": {"command": {"type": "string", "description": "One shell command that only reads, e.g. `which -a node; node --version`"}},
+            "properties": {"command": {"type": "string", "description": "Shell text only, e.g. node --version. Omit the tool name."}},
             "required": ["command"]
         }),
     }
@@ -1995,9 +2206,10 @@ async fn run_check(command: &str, cwd: Option<&str>, cancel: &CancellationToken,
         .env_remove("CORTEX_PLUGIN_INSTANCE")
         .process_group(0)
         .kill_on_drop(true);
-    if let Some(cwd) = cwd.filter(|cwd| std::path::Path::new(cwd).is_dir()) {
-        process.current_dir(cwd);
-    }
+    let Some(cwd) = cwd.filter(|value| std::path::Path::new(value).is_absolute()) else {
+        return Check { output: "Selected shell folder unavailable. No check was started.".into(), exit_code: Some(126) };
+    };
+    process.current_dir(cwd);
     let mut child = match process.spawn() {
         Ok(child) => child,
         Err(error) => return Check { output: format!("could not start: {error}"), exit_code: Some(127) },

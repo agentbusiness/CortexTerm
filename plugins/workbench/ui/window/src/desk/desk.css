@@ -763,3 +763,12 @@ button.ct-inv-item:hover,.ct-inv-item.open:hover{background:var(--rubric-wash);}
 #cc .ct-progress.indeterminate .ct-progress-track>span{width:28%;animation:ct-output-busy 1.4s ease-in-out infinite alternate;}
 @keyframes ct-output-busy{from{transform:translateX(0);}to{transform:translateX(255%);}}
 @media(prefers-reduced-motion:reduce){#cc .ct-progress.indeterminate .ct-progress-track>span{animation:none;}}
+
+.ct-run-compare { flex-basis: 100%; min-width: 0; white-space: pre-line; overflow-wrap: anywhere; }
+.ct-run-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: .75rem; }
+.ct-run-pair pre { overflow: auto; max-height: 12rem; white-space: pre-wrap; }
+.ct-ask-reply { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+.ct-ask-reply input { flex: 1 1 12rem; min-width: 0; color: inherit; background: transparent; border: 1px solid var(--rule); padding: .35rem; }
+.ct-selected-evidence, .ct-line-answer { border-inline-start: 2px solid var(--rubric); padding-inline-start: .5rem; }
+.ct-line-answer { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ct-answer-code { max-width: 100%; overflow: auto; white-space: pre-wrap; }

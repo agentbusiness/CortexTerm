@@ -7,6 +7,7 @@
 
 import { useSyncExternalStore } from 'react';
 import { runtimeFor } from '@cortex/sdk';
+import type { WatchQuestion } from './WatchQuestion';
 import type { Run, TermState } from './api';
 
 export type PaneKind = 'term' | 'editor' | 'run' | 'process' | 'alerts' | 'ssh' | 'schedules';
@@ -31,6 +32,7 @@ export interface DeskRec {
   sessionId?: string;
   /** The Desk's `terminal` session on each joined computer it asked on (node -> session). */
   sessions?: Record<string, string>;
+  watches?: WatchQuestion[];
   panes: PaneRec[];
   /** Pane ids on the Stage, at most three, left to right. */
   stage: string[];

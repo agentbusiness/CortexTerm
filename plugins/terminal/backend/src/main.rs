@@ -98,6 +98,9 @@ fn main() {
         hello.provides = [
             methods::OPEN,
             methods::WRITE,
+            "terminal.publisher.release",
+            "terminal.proposal.reserve",
+            "terminal.proposal.submit",
             methods::RESIZE,
             methods::CLOSE,
             methods::LIST,

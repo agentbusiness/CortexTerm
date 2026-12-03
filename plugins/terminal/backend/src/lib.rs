@@ -514,8 +514,6 @@ impl Terminals {
         if lock(&term.exit).is_some() {
             return Err(RpcError::new(codes::CONFLICT, format!("terminal `{}` has exited", params.term_id)));
         }
-        let typed = lock(&term.tracker).typed();
-        self.emit_all(typed);
         let connected = lock(&self.daemon).clone();
         let daemon = match connected {
             Some(daemon) => daemon,
@@ -530,8 +528,45 @@ impl Terminals {
         } else {
             base64::engine::general_purpose::STANDARD.encode(params.data.as_bytes())
         };
-        let answer = daemon.request(Op::Write { term_id: params.term_id, data });
+        let (typed, answer) = {
+            let mut tracker = lock(&term.tracker);
+            (tracker.typed(), daemon.request(Op::Write { term_id: params.term_id, data }))
+        };
+        self.emit_all(typed);
         Daemon::answer::<Value>(answer).await.map(|_| ()).map_err(daemon_error)
+    }
+
+    /// Workbench submission with an identity reserved by the terminal flow. Ordinary PTY
+    /// keystrokes cancel attribution. They never inherit a reviewed command's identity.
+    async fn submit_proposal(&self, params: Value) -> Result<Value, RpcError> {
+        #[derive(serde::Deserialize)]
+        struct Submission { term_id: String, run_id: String, command: String }
+        let Submission { term_id, run_id, command } = cc_protocol::parse_params(params)?;
+        if !run_id.strip_prefix("run-").is_some_and(|id| id.len() == 32 && uuid::Uuid::parse_str(id).is_ok())
+            || command.trim().is_empty() || command.len() > 32_768
+            || command.chars().any(|c| c.is_control() && c != '\n') {
+            return Err(RpcError::invalid_params("invalid reviewed command or Run identity"));
+        }
+        let term = self.get(&term_id)?;
+        let daemon = self.daemon().await?;
+        let data = if command.contains('\n') {
+            format!("\x15\x1b[200~{command}\x1b[201~\r")
+        } else { format!("\x15{command}\r") };
+        let request = {
+            let mut tracker = lock(&term.tracker);
+            if !tracker.submit(&run_id, &command) {
+                return Err(RpcError::new(codes::CONFLICT, "the shell is busy or is waiting for its prompt"));
+            }
+            daemon.request(Op::Write { term_id, data: base64::engine::general_purpose::STANDARD.encode(data) })
+        };
+        if let Err(error) = Daemon::answer::<Value>(request).await {
+            let error = daemon_error(error);
+            if matches!(error.code.as_str(), codes::NOT_FOUND | codes::CONFLICT | codes::INVALID_PARAMS) {
+                lock(&term.tracker).forget_submission(&run_id);
+            }
+            return Err(error);
+        }
+        Ok(Value::Null)
     }
 
     pub async fn resize(&self, params: ResizeParams) -> Result<TermInfo, RpcError> {
@@ -788,6 +823,15 @@ impl Terminals {
         use cc_protocol::parse_params;
         match method {
             methods::OPEN => to_value(&self.open(parse_params(params)?).await?),
+            "terminal.publisher.release" => lookup::release(params["target"].as_str().unwrap_or("")).await
+                .map(Value::String).map_err(|e| RpcError::new(codes::UNAVAILABLE, e)),
+            "terminal.proposal.reserve" => {
+                let p: TermParams = parse_params(params)?;
+                let term = self.get(&p.term_id)?;
+                let id = lock(&term.tracker).reserve_submission().ok_or_else(|| RpcError::new(codes::CONFLICT, "another submission is pending"))?;
+                Ok(Value::String(id))
+            }
+            "terminal.proposal.submit" => self.submit_proposal(params).await,
             methods::WRITE => {
                 self.write(parse_params(params)?).await?;
                 Ok(Value::Null)

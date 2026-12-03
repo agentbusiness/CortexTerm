@@ -8,15 +8,15 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ago, errorMessage, useRuntime } from '@cortex/sdk';
-import type { TraceGraph, TraceInfo, TraceRecord, TraceSummary } from './api';
+import type { DeskAsk as Ask, TraceGraph, TraceInfo, TraceRecord, TraceSummary } from './api';
 import { rate, seconds, shortPath, size } from './api';
 
-type Ask = (text: string, intent: 'ask' | 'explain' | 'fix', runId?: string) => void;
 
-export function Traces({ open, home, onOpen, onAsk, onOpenRun }: {
-  open: string; home: string; onOpen: (id: string) => void; onAsk: Ask; onOpenRun: (runId: string) => void;
+
+export function Traces({ open, range, home, onOpen, onAsk, onOpenRun }: {
+  open: string; range?: {from:number; to:number}; home: string; onOpen: (id: string) => void; onAsk: Ask; onOpenRun: (runId: string) => void;
 }) {
-  return open ? <TraceView id={open} home={home} onClose={() => onOpen('')} onAsk={onAsk} onOpenRun={onOpenRun} /> : <TraceList home={home} onOpen={onOpen} />;
+  return open ? <TraceView key={open} range={range} id={open} home={home} onClose={() => onOpen('')} onAsk={onAsk} onOpenRun={onOpenRun} /> : <TraceList home={home} onOpen={onOpen} />;
 }
 
 // --- the traces kept ----------------------------------------------------------------------------
@@ -97,13 +97,14 @@ function TraceList({ home, onOpen }: { home: string; onOpen: (id: string) => voi
 
 // --- one trace ----------------------------------------------------------------------------------
 
-function TraceView({ id, home, onClose, onAsk, onOpenRun }: { id: string; home: string; onClose: () => void; onAsk: Ask; onOpenRun: (runId: string) => void }) {
+function TraceView({ id, range, home, onClose, onAsk, onOpenRun }: { id: string; range?: {from:number; to:number}; home: string; onClose: () => void; onAsk: Ask; onOpenRun: (runId: string) => void }) {
   const client = useRuntime().client;
   const [summary, setSummary] = useState<TraceSummary | null>(null);
   const [whole, setWhole] = useState<TraceSummary | null>(null);
   const [starts, setStarts] = useState<TraceRecord[]>([]);
   const [problem, setProblem] = useState<string | null>(null);
   const [zoom, setZoom] = useState<{ from: number; to: number } | null>(null);
+  useEffect(() => { setZoom(range ?? null); }, [range?.from, range?.to]);
   const [tab, setTab] = useState<'graph' | 'folders' | 'hosts' | 'log'>('graph');
   const [copied, setCopied] = useState(false);
   const live = whole != null && whole.trace.ended == null;
@@ -180,7 +181,7 @@ function TraceView({ id, home, onClose, onAsk, onOpenRun }: { id: string; home: 
       </div>
       {trace.cwd && <div className="ct-inv-cwd ct-label ct-faint">IN <span className="ct-mono">{shortPath(trace.cwd, home)}</span></div>}
       <div className="ct-inv-actions">
-        <button type="button" className="detent sm warn" onClick={() => onAsk(explainQuestion(whole), 'explain')}>EXPLAIN</button>
+        <button type="button" className="detent sm warn" onClick={() => onAsk('Explain this recorded process trace. Cite the observations that matter.', 'explain', trace.run_id ?? undefined, { evidenceOnly: true, observation: whole.text })}>EXPLAIN</button>
         {trace.run_id && <button type="button" className="detent sm" onClick={() => onOpenRun(trace.run_id!)}>FULL LOG</button>}
         {live && <button type="button" className="detent sm" onClick={() => void stop()}>STOP</button>}
         <button type="button" className="detent sm" onClick={() => { void navigator.clipboard?.writeText(`trace://${trace.id}`); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>{copied ? 'COPIED' : 'COPY TRACE://'}</button>
@@ -207,7 +208,8 @@ function TraceView({ id, home, onClose, onAsk, onOpenRun }: { id: string; home: 
           <button type="button" className={`ct-seg${zoom ? ' on' : ''}`} disabled={!zoom} title="Pick a phase to zoom into it">ZOOM</button>
         </div>
         {summary.series.length < 2 ? <p className="ct-hint">The chart fills in as the tree is read (every 4 s).</p> : (
-          <TraceChart summary={summary} starts={starts.filter((s) => s.at >= summary.from && s.at <= summary.to)} phases={whole.phases} />
+          <TraceChart explain={(evidence) => onAsk('What happened around this sample? Distinguish observed starts from possible causes.', 'explain', trace.run_id ?? undefined,
+            { evidenceOnly: true, observation: JSON.stringify({ trace: trace.id, limits: trace.limits, ...evidence }) })} summary={summary} starts={starts.filter((s) => s.at >= summary.from && s.at <= summary.to)} phases={whole.phases} />
         )}
       </section>
 
@@ -270,9 +272,10 @@ const TOP = 14;
 
 /** The tree's CPU (and GPU when used) and memory on one time axis; the phases as bands; a tick at
  *  the bottom for every process that started. Hover reads a moment. */
-function TraceChart({ summary, starts, phases }: { summary: TraceSummary; starts: TraceRecord[]; phases: TraceSummary['phases'] }) {
+function TraceChart({ summary, starts, phases, explain }: { explain: (evidence: Record<string, unknown>) => void; summary: TraceSummary; starts: TraceRecord[]; phases: TraceSummary['phases'] }) {
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(320);
+  const [pinned, setPinned] = useState<number | null>(null);
   const [hover, setHover] = useState<number | null>(null);
   useEffect(() => {
     const node = box.current;
@@ -297,7 +300,8 @@ function TraceChart({ summary, starts, phases }: { summary: TraceSummary; starts
   const ticksY = TOP + lanes.length * (LANE + GAP);
   const height = ticksY + 12;
   const laneY = (index: number) => TOP + index * (LANE + GAP);
-  const reading = hover != null ? points.reduce((best, p) => (Math.abs(p.at - hover) < Math.abs(best.at - hover) ? p : best), points[0]!) : null;
+  const selected = hover ?? pinned;
+  const reading = selected != null ? points.reduce((best, p) => (Math.abs(p.at - selected) < Math.abs(best.at - selected) ? p : best), points[0]!) : null;
   const bucket = span / Math.max(1, points.length);
   const near = reading ? starts.filter((s) => Math.abs(s.at - reading.at) <= bucket) : [];
   const names = [...new Set(near.map((s) => s.name).filter(Boolean))];
@@ -321,7 +325,11 @@ function TraceChart({ summary, starts, phases }: { summary: TraceSummary; starts
           {names.length > 0 && <span className="k-run">started {names.slice(0, 4).join(', ')}</span>}
         </> : <span className="ct-faint">Hover to read a moment · the phases are the orange bands</span>}
       </div>
-      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="ct-inv-svg"
+      <button type="button" className="ct-act" onClick={() => {
+        const sample = reading ?? points.reduce((peak, p) => p.cpu > peak.cpu ? p : peak, points[0]!);
+        if (sample) explain({ sample, intervalMs: bucket, observedStarts: starts.filter(s => Math.abs(s.at - sample.at) <= bucket).slice(0, 12).map(s => ({ at:s.at, name:s.name, pid:s.pid })) });
+      }}>{reading ? 'Explain selected sample' : 'Explain CPU peak'}</button>
+      <svg onClick={(event) => setPinned(atOf(event.clientX - event.currentTarget.getBoundingClientRect().left))} width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="ct-inv-svg"
         onMouseMove={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setHover(atOf(event.clientX - rect.left)); }}
         onMouseLeave={() => setHover(null)}>
         {ticks.map((t) => (
@@ -504,11 +512,6 @@ function Log({ id, from, to, home }: { id: string; from: number; to: number; hom
       {more && <div className="ct-faint">The first 400; zoom into a phase for the rest.</div>}
     </div>
   );
-}
-
-function explainQuestion(summary: TraceSummary): string {
-  const t = summary.trace;
-  return `What did \`${t.command || t.label}\` do while it was traced, and is anything in it unusual or worth fixing? Here is its trace summary:\n${summary.text}`;
 }
 
 function clock(at: number, short?: boolean): string {

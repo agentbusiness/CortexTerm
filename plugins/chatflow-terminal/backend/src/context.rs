@@ -205,3 +205,26 @@ pub fn notice(aliases: &[String], current: &[String]) -> &'static str {
 pub fn is_binding(alias: &str) -> bool {
     alias.starts_with(PREFIX)
 }
+
+/// Content identities are comparable between different folders. The learning fingerprints
+/// above deliberately include the folder identity, which makes them unsuitable for this view.
+pub async fn comparison_inputs(cwd: &str) -> serde_json::Value {
+    let cwd = PathBuf::from(cwd);
+    if !cwd.is_absolute() { return serde_json::Value::Null; }
+    let Ok(permit) = CAPTURE.try_acquire() else { return serde_json::Value::Null };
+    let job = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut files = serde_json::Map::new();
+        let mut budget = MAX_TOTAL;
+        for name in INPUTS {
+            let path = cwd.join(name);
+            if let Some(value) = match fingerprint(&path, &mut budget) {
+                Ok(Some(id)) => Some(id),
+                Ok(None) => None,
+                Err(()) => Some("unreadable".into()),
+            } { files.insert(name.to_string(), value.into()); }
+        }
+        serde_json::Value::Object(files)
+    });
+    tokio::time::timeout(Duration::from_millis(500), job).await.ok().and_then(Result::ok).unwrap_or_default()
+}

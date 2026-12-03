@@ -10,16 +10,17 @@ import { defaultKeymap, history, historyKeymap, undo, redo, deleteLine } from '@
 import { search, openSearchPanel, replaceAll, searchKeymap } from '@codemirror/search';
 import { LanguageDescription, syntaxHighlighting, defaultHighlightStyle } from '@codemirror/language';
 import { languages } from '@codemirror/language-data';
-import { ago, errorMessage, useRuntime } from '@cortex/sdk';
+import { ago, errorMessage, useJournal, useRuntime } from '@cortex/sdk';
 import type { FileText, Histogram, Proc, Run, RunOutput } from './api';
 import { quote, seconds, shortPath, size } from './api';
 import { Processes } from './Sidebar';
 import type { PaneRec } from './store';
+import { AnswerText } from './AnswerText';
 import { SecurityPane } from './SecurityProtection';
 
 const languageSlot = new Compartment();
 
-type Ask = (text: string, intent: 'ask' | 'explain' | 'fix', runId?: string) => void;
+import type { DeskAsk as Ask } from './api';
 
 interface PaneControls { focused: boolean; onFocus: () => void; onShelf: () => void; onClose: () => void; bare?: boolean }
 
@@ -142,7 +143,7 @@ export function EditorPane({ pane, focused, bare, home, onFocus, onShelf, onClos
 
 /** One Run's output as a log: lines over time, a filter, the lines. `named` puts the command on top
  *  (the side pane's LOG, where nothing else says which Run it is). */
-export function RunPane({ pane, focused, bare, home, named, inCard, onFocus, onShelf, onClose, onAsk, onRun }: PaneControls & { pane: PaneRec; home: string; named?: boolean; inCard?: boolean; onAsk: Ask; onRun?: (command: string) => void }) {
+export function RunPane({ pane, focused, bare, home, named, inCard, anchorLine, sessionId, lineAnswers, onFocus, onShelf, onClose, onAsk, onRun }: PaneControls & { pane: PaneRec; home: string; named?: boolean; inCard?: boolean; anchorLine?: number; sessionId?: string; lineAnswers?: Map<number | undefined, string>; onAsk: Ask; onRun?: (command: string) => void }) {
   const [run, setRun] = useState<Run | null>(null);
   const [histogram, setHistogram] = useState<Histogram | null>(null);
   const [output, setOutput] = useState<RunOutput | null>(null);
@@ -151,19 +152,43 @@ export function RunPane({ pane, focused, bare, home, named, inCard, onFocus, onS
   const client = useRuntime().client;
   const runId = pane.runId ?? '';
 
+  const journal = useJournal(sessionId ?? null);
+  const answers = useMemo(() => {
+    if (lineAnswers) return lineAnswers;
+    const turns = new Map<string, number>();
+    const lines = new Map<number, string>();
+    for (const entry of journal.entries) {
+      const d = entry.data;
+      if (entry.kind === 'user_message' && d.target_run_id === runId && typeof d.target_line === 'number') turns.set(String(d.run_id), d.target_line);
+      const n = turns.get(String(d.run_id));
+      if (n && entry.kind === 'assistant_message' && typeof d.text === 'string') lines.set(n, d.text);
+    }
+    return lines;
+  }, [lineAnswers, runId, journal.entries]);
+  const [picked, setPicked] = useState<number>();
+  const anchor = picked ?? anchorLine;
+  useEffect(() => { setPicked(undefined); }, [runId, anchorLine]);
+  const selectedLine = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    client.call<{ runs: Run[] }>('terminal.runs', { limit: 200 }).then((list) => setRun(list?.runs?.find((entry) => entry.id === runId) ?? null)).catch(() => undefined);
-    client.call<Histogram>('terminal.run.histogram', { run_id: runId, buckets: 40 }).then(setHistogram).catch(() => undefined);
+    let active = true;
+    setRun(null); setHistogram(null); setOutput(null); setFilter('');
+    client.call<{ runs: Run[] }>('terminal.runs', { limit: 200 }).then(list => { if (active) setRun(list?.runs?.find(entry => entry.id === runId) ?? null); }).catch(() => undefined);
+    client.call<Histogram>('terminal.run.histogram', { run_id: runId, buckets: 40 }).then(hist => { if (active) setHistogram(hist); }).catch(() => undefined);
+    return () => { active = false; };
   }, [runId, client]);
 
   useEffect(() => {
+    let active = true;
+    const anchored = anchor != null && !filter;
     const timer = setTimeout(() => {
-      client.call<RunOutput>('terminal.run.output', { run_id: runId, from: -400, count: 400, filter })
-        .then((result) => { setOutput(result); setProblem(null); })
-        .catch((cause) => setProblem(errorMessage(cause)));
+      client.call<RunOutput>('terminal.run.output', { run_id: runId, from: anchored ? Math.max(0, anchor - 21) : -400, count: anchored ? 60 : 400, filter })
+        .then(result => { if (active) { setOutput(result); setProblem(null); } })
+        .catch(cause => { if (active) setProblem(errorMessage(cause)); });
     }, 150);
-    return () => clearTimeout(timer);
-  }, [runId, filter, client]);
+    return () => { active = false; clearTimeout(timer); };
+  }, [runId, filter, client, anchor]);
+
+  useEffect(() => { selectedLine.current?.scrollIntoView({ block: 'nearest' }); }, [anchor, output]);
 
   const top = Math.max(1, ...(histogram?.buckets ?? []).map((bucket) => bucket.info + bucket.warn + bucket.error));
   const totals = (histogram?.buckets ?? []).reduce((all, bucket) => ({ info: all.info + bucket.info, warn: all.warn + bucket.warn, error: all.error + bucket.error }), { info: 0, warn: 0, error: 0 });
@@ -203,16 +228,17 @@ export function RunPane({ pane, focused, bare, home, named, inCard, onFocus, onS
             <button key={value || 'all'} type="button" className={`detent sm${filter === value ? ' warn' : ''}`} onClick={() => setFilter(value)}>{value ? value.replace('level>=', '').toUpperCase() + '+' : 'ALL'}</button>
           ))}
           <span className="grow" />
-          {worst.length > 0 && <button type="button" className="detent sm warn" onClick={() => onAsk(`These errors came from \`${run?.command ?? ''}\`. What is the cause?\n${worst.map((line) => line.text).join('\n')}`, 'explain', runId)}>EXPLAIN THE ERRORS</button>}
+          {worst.length > 0 && <button type="button" className="detent sm warn" onClick={() => onAsk('Explain these recorded errors and cite the decisive line.', 'explain', runId, { termId: run?.term_id, observation: worst.map(line => `L${line.n + 1}: ${line.text}`).join('\n') })}>EXPLAIN THE ERRORS</button>}
         </div>}
         {problem && <p className="ct-hint ct-warn">{problem}</p>}
         <div className="ct-loglines ct-mono">
           {(output?.lines ?? []).map((line) => (
-            <div key={line.n} className={`ct-logline ${line.level}`}>
+            <div ref={line.n + 1 === anchor ? selectedLine : undefined} key={line.n} className={`ct-logline ${line.level}${line.n + 1 === anchor ? ' ct-selected-evidence' : ''}`}>
               <span className="ct-faint n">{line.n + 1}</span>
               {leveled && <span className={`lvl ${line.level}`}>{line.level && line.level !== 'info' ? line.level.toUpperCase() : ''}</span>}
               <span className="t">{line.text}</span>
-              <LineActions text={line.text} cwd={run?.cwd ?? pane.cwd} command={run?.command ?? pane.title} onExplain={(text) => onAsk(text, 'explain')} onRun={onRun} onFilter={setFilter} />
+              <LineActions text={line.text} cwd={run?.cwd ?? pane.cwd} command={run?.command ?? pane.title} onExplain={() => onAsk(`Explain line ${line.n + 1} of this Run in context.`, 'explain', runId, { termId: run?.term_id, line: line.n + 1, observation: line.text })} onRun={onRun} onFilter={setFilter} />
+              {answers.get(line.n + 1) && <div className="ct-line-answer"><AnswerText text={answers.get(line.n + 1)!} open={n => { setFilter(''); setPicked(n); }} /></div>}
             </div>
           ))}
           {output && output.lines.length === 0 && <p className="ct-hint">No lines{filter ? ' match' : ''}.</p>}

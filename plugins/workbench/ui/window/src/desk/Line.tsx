@@ -28,7 +28,7 @@ export interface LineProps {
   home: string;
   disabled?: string | null;
   onShell: (command: string, how: 'here' | 'pane' | 'background' | 'watch') => void;
-  onAsk: (text: string, intent: 'ask' | 'explain') => void;
+  onAsk: (text: string, intent: 'ask' | 'explain', replyTo?: string, sourceTerm?: string, fresh?: boolean) => void;
   onEdit: (path: string) => void;
 }
 
@@ -68,7 +68,19 @@ export const Line = forwardRef<LineHandle, LineProps>(function Line({ termId, se
   const journal = useJournal(sessionId ?? null);
   const assessment = assessed?.termId === termId && assessed?.client === client ? assessed.result : null;
   const editActive = forced !== 'ask' && editQuery(value) !== null;
-  const mode: Mode = forced ?? (editActive ? 'shell' : value.startsWith('?') ? 'ask' : value.startsWith('!') ? 'shell' : assessment?.kind ?? 'shell');
+  const [fresh, setFresh] = useState(false);
+  const previous = useMemo(() => {
+    const user = journal.entries.findLast(e => e.kind === 'user_message' && (e.data.display_term_id ?? e.data.term_id) === termId);
+    if (!user) return null;
+    const turn = user.data.run_id;
+    if (typeof turn !== 'string' || typeof user.data.term_id !== 'string') return null;
+    return { id: turn, term: user.data.term_id, at: user.ts_ms };
+  }, [journal.entries, termId]);
+  const recent = !fresh && previous && Date.now() - previous.at < 30 * 60_000;
+  const query = value.replace(/^\?\s*/, '').trim();
+  const replying = recent && /^(?:find it|try again|try the other one|why|continue|answer my questions?|not with\b.*|instead\b.*|that (?:didn.t|did not) work)[?!. ]*$/i.test(query);
+  const mode: Mode = forced ?? (editActive ? 'shell' : (replying || value.startsWith('?')) ? 'ask' : value.startsWith('!') ? 'shell' : assessment?.kind ?? 'shell');
+  const replyTo = mode !== 'shell' && recent ? previous : null;
   const currentInput = useRef({ value, termId, client, mode });
   currentInput.current = { value, termId, client, mode };
   const runs = runContext?.termId === termId && runContext?.client === client ? runContext.runs : NO_RUNS;
@@ -211,6 +223,7 @@ export const Line = forwardRef<LineHandle, LineProps>(function Line({ termId, se
   const reset = () => {
     setValue('');
     setForced(null);
+    setFresh(false);
     setAssessed(null);
     setCompletions(null);
     setPrediction(null);
@@ -228,7 +241,7 @@ export const Line = forwardRef<LineHandle, LineProps>(function Line({ termId, se
     if (editActive) { filePicker.accept(); return; }
     if (!text.trim()) return;
     if (mode !== 'shell') {
-      onAsk(text, 'ask');
+      onAsk(text, 'ask', replyTo?.id, replyTo?.term, fresh || !replyTo);
       reset();
       return;
     }
@@ -387,7 +400,7 @@ export const Line = forwardRef<LineHandle, LineProps>(function Line({ termId, se
       )}
       <div className={`ct-write${editActive ? ' edit' : mode === 'shell' ? ' shell' : ' ask'}`} onMouseDown={(event) => { if (event.target === event.currentTarget) { event.preventDefault(); input.current?.focus(); } }}>
         <button type="button" className="ct-mode" onClick={() => setForced(mode === 'shell' ? 'ask' : 'shell')}
-          title={editActive ? 'Find a file · Escape to cancel · click or ⌘I to ask about this text' : auto ? 'Decided from what you type · click or ⌘I to switch' : 'Click or ⌘I to switch'}>{editActive ? 'EDIT' : mode === 'shell' ? 'SHELL' : 'ASK'}</button>
+          title={editActive ? 'Find a file · Escape to cancel · click or ⌘I to ask about this text' : auto ? 'Decided from what you type · click or ⌘I to switch' : 'Click or ⌘I to switch'}>{editActive ? 'EDIT' : mode === 'shell' ? 'SHELL' : replyTo ? 'REPLY' : 'ASK'}</button>
         <div className="ct-write-field">
           <div className="ct-line-mirror" aria-hidden>
             {mode === 'shell' && !editActive ? highlight(value) : <span>{value}</span>}
@@ -419,6 +432,7 @@ export const Line = forwardRef<LineHandle, LineProps>(function Line({ termId, se
           />
         </div>
         <div className="ct-line-acts">
+          {replyTo && <button type="button" className="ct-act" onClick={() => { setFresh(true); setForced('ask'); }}>New question</button>}
           {value.trim() && !editActive && <button type="button" className="ct-more-btn" aria-expanded={more} onClick={() => setMore((open) => !open)} title="More ways to run it">⋯</button>}
           {more && !editActive && (
             <div className="ct-line-menu" role="menu" onMouseLeave={() => setMore(false)}>

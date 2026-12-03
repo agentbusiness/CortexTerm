@@ -559,27 +559,14 @@ async fn resolve_outcome(flow: &Flow, episode: &mut Episode, entries: &[JournalE
             episode.outcome_exit = binding.data.get("exit_code").and_then(Value::as_i64);
         }
     }
-    if episode.outcome_id.is_empty() && !episode.term_id.is_empty() && episode.proposal_ms > 0 {
-        // A hot swap loses the in-memory follow-up, but not the proposal or command history.
-        // Recover the first command after the proposal, bounded by the next manual request.
-        let until = entries
-            .iter()
-            .find(|e| {
-                e.seq > episode.seq
-                    && e.kind == kinds::USER_MESSAGE
-                    && field(&e.data, "term_id") == episode.term_id
-                    && e.data.get("continuing").and_then(Value::as_bool) != Some(true)
-            })
-            .map_or(episode.proposal_ms + 600_000, |e| e.ts_ms.min(episode.proposal_ms + 600_000));
-        let found = rows(
-            flow,
-            "MATCH (r:CommandRun)-[:IN_SHELL]->(s:Shell {key: $shell}) WHERE r.started_ms >= $after AND r.started_ms <= $until RETURN r.key ORDER BY r.started_ms LIMIT 1",
-            json!({"shell": episode.term_id, "after": episode.proposal_ms, "until": until}),
-            1,
-        )
-        .await?;
-        if let Some(id) = found.first().and_then(|row| row.first()).and_then(Value::as_str) {
-            episode.outcome_id = id.into();
+    if episode.outcome_id.is_empty() {
+        // A restart between submission and the start event can only recover this reserved ID.
+        if let Some(sent) = entries.iter().rev().find(|entry| field(&entry.data, "run_id") == episode.run
+            && field(&entry.data, "purpose") == "terminal_proposal_submission") {
+            let id = field(&sent.data, "command_id");
+            let found = rows(flow, "MATCH (r:CommandRun {key: $id})-[:IN_SHELL]->(:Shell {key: $term}) RETURN r.key LIMIT 1",
+                json!({"id":id,"term":episode.term_id}), 1).await?;
+            if !found.is_empty() { episode.outcome_id = id.to_owned(); }
         }
     }
     let mut outcome_ms = 0;

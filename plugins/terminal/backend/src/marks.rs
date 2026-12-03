@@ -123,6 +123,8 @@ pub struct Tracker {
     ansi: Vec<u8>,
     overwritten_ansi: Vec<u8>,
     command: Option<String>,
+    reservation: Option<(String, std::time::Instant)>,
+    submission: Option<(String, String, std::time::Instant)>,
     recorder: Option<Recorder>,
     last_output: u64,
     bell: bool,
@@ -173,6 +175,8 @@ impl Tracker {
             ansi: Vec::new(),
             overwritten_ansi: Vec::new(),
             command: None,
+            reservation: None,
+            submission: None,
             recorder: None,
             last_output: 0,
             bell: false,
@@ -381,8 +385,38 @@ impl Tracker {
         std::mem::take(&mut self.out)
     }
 
+    pub fn reserve_submission(&mut self) -> Option<String> {
+        if self.reservation.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs() < 15) {
+            return None;
+        }
+        let id = format!("run-{}", uuid::Uuid::new_v4().simple());
+        self.reservation = Some((id.clone(), std::time::Instant::now()));
+        Some(id)
+    }
+
+    /// Reserve an identity only while the reviewed text is entering an integrated shell.
+    pub fn submit(&mut self, id: &str, command: &str) -> bool {
+        if !self.reservation.as_ref().is_some_and(|(key, at)| key == id && at.elapsed().as_secs() < 15) { return false; }
+        self.reservation = None;
+        if !self.state.integrated || !self.state.at_prompt || self.recorder.is_some()
+            || self.state.interactive || self.state.alternate_screen
+            || self.submission.as_ref().is_some_and(|(_, _, at)| at.elapsed().as_secs() < 15) {
+            return false;
+        }
+        self.submission = Some((id.into(), command.trim().into(), std::time::Instant::now()));
+        true
+    }
+
+    pub fn forget_submission(&mut self, id: &str) {
+        if self.submission.as_ref().is_some_and(|(key, _, _)| key == id) {
+            self.submission = None;
+        }
+    }
+
     /// The user typed into the terminal: a bell has been seen, a prompt has its answer.
     pub fn typed(&mut self) -> Vec<(&'static str, Value)> {
+        self.reservation = None;
+        self.submission = None;
         self.bell = false;
         self.answered = self.recorder.is_some();
         self.publish_state();
@@ -766,7 +800,8 @@ impl Tracker {
             _ => 0,
         };
         let run = Run {
-            id: format!("run-{}", uuid::Uuid::new_v4().simple()),
+            id: self.submission.take().filter(|(_, submitted, at)| submitted == &command && at.elapsed().as_secs() < 15)
+                .map(|(id, _, _)| id).unwrap_or_else(|| format!("run-{}", uuid::Uuid::new_v4().simple())),
             term_id: self.state.term_id.clone(),
             command,
             cwd,

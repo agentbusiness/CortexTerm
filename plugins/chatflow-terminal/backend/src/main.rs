@@ -3,11 +3,12 @@
 //! A turn gathers facts and learned memory, then uses model calls and read-only checks. The shell's
 //! folder and last Runs, a failed Run's output, and the machine's processes and ports when the
 //! question is about them go before the user's text. The flow streams the answer into the session
-//! journal and, when the answer carries a ```sh block, journals that one command as a proposal
-//! together with the risk engine's assessment (`terminal.assess`). The model only proposes and
-//! explains; whether a command runs is the user's and the risk engine's call, never the model's.
+//! journal. A structured proposal records one command, its success condition and the risk
+//! assessment. Acceptance binds the reviewed command to its shell Run. Code examples are prose.
 
 mod flow;
+mod observe;
+mod task;
 mod config;
 mod routing;
 mod learning;

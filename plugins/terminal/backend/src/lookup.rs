@@ -193,3 +193,35 @@ fn package(ecosystem: &str, word: &str, version_flag: Option<String>) -> Option<
     let name = if ecosystem == "PyPI" { name.to_lowercase().replace('_', "-") } else { name };
     (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "@/._-".contains(c))).then(|| Package { ecosystem: ecosystem.into(), name, version, ..Package::default() })
 }
+
+/// Only the fixed public metadata endpoints below are reachable. No credentials, redirects or
+/// executable downloads. Bound both elapsed time and bytes, including chunked responses.
+pub async fn release(target: &str) -> Result<String, String> {
+    let token = target.to_ascii_lowercase();
+    if token.is_empty() || token.len() > 100 || !token.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+        return Err("give a public package token such as brave-browser".into());
+    }
+    let brave = matches!(token.as_str(), "brave" | "brave-browser");
+    let url = if brave { "https://api.github.com/repos/brave/brave-browser/releases/latest".to_owned() }
+        else { format!("https://formulae.brew.sh/api/cask/{token}.json") };
+    let client = reqwest::Client::builder().user_agent("CortexTerm-release-lookup").timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
+    let mut response = client.get(&url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > 1_048_576 { return Err("metadata exceeded the 1 MiB read limit".into()); }
+        body.extend_from_slice(&chunk);
+    }
+    let data: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    if brave {
+        let assets = data["assets"].as_array().ok_or("release has no asset list")?;
+        let links: Vec<_> = assets.iter().filter_map(|a| a["browser_download_url"].as_str())
+            .filter(|s| s.starts_with("https://github.com/brave/brave-browser/releases/download/"))
+            .filter(|s| if os == "macos" { s.ends_with(".dmg") || s.ends_with(".pkg") } else { s.ends_with(".deb") || s.ends_with(".rpm") })
+            .take(16).collect();
+        return Ok(format!("Publisher metadata {url}, runner {os}/{arch}, release {}, release page {}, installer candidates {}. Check architecture before proposing one. Nothing downloaded or installed.", data["tag_name"], data["html_url"], json!(links)));
+    }
+    Ok(format!("Public macOS cask catalog {url}, runner {os}/{arch}. Publisher homepage {}, catalog version {}. This is catalog metadata. Verify publisher and platform before proposing installation.", data["homepage"].as_str().unwrap_or("unknown").chars().take(500).collect::<String>(), data["version"].as_str().unwrap_or("unknown").chars().take(80).collect::<String>()))
+}

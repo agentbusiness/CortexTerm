@@ -18,13 +18,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { createPortal } from 'react-dom';
 import { Caret, ComputerScope, Divider, ago, errorMessage, runtime, runtimeFor, useHost, useRuntime, useShared } from '@cortex/sdk';
 import './sidebar.css';
-import type { Proc, TermState } from './api';
+import type { AskTarget, Proc, TermState } from './api';
 import { shortPath } from './api';
 import { Line, type LineHandle } from './Line';
 import { Sidebar, modelLabel, useUsedModel } from './Sidebar';
 import { TermPane, type TermActions } from './TermPane';
 import { AlertsPane, EditorPane, ProcessPane, RunPane } from './Views';
 import { Investigate } from './Investigate';
+import { WatchMonitor } from './WatchQuestion';
 import { Traces } from './Traces';
 import { SchedulesPane, SshPane } from './Machines';
 import { Cluster, ComputerPicker, LOCAL_COMPUTER, useClusterLayout, type Computer } from './Cluster';
@@ -69,7 +70,7 @@ async function homeProject(client: Client): Promise<{ id: string; root: string }
 }
 
 type SideView = 'machine' | 'alerts' | 'traces' | 'ssh' | 'schedules' | 'files' | 'cleanup' | 'log' | 'investigate';
-interface SideDetails { run?: string; pid?: number; trace?: string }
+interface SideDetails { run?: string; line?: number; pid?: number; trace?: string; range?: {from:number; to:number} }
 /** This computer's key in `ct.side.details`: memory settings refuse a member without a name. */
 const LOCAL_DETAILS = 'local';
 
@@ -317,9 +318,9 @@ export function Desk() {
   const sideAlertCount = sideAlerts.needing;
   const details = sideDetails[sideNode || LOCAL_DETAILS] ?? {};
   const sideRun = details.run ?? '', sidePid = details.pid ?? 0, sideTrace = details.trace ?? '';
-  const setSideRun = useCallback((run: string) => setSideDetails((current) => ({ ...current, [sideNode || LOCAL_DETAILS]: { ...current[sideNode || LOCAL_DETAILS], run } })), [sideNode, setSideDetails]);
+  const setSideRun = useCallback((run: string) => setSideDetails((current) => ({ ...current, [sideNode || LOCAL_DETAILS]: { ...current[sideNode || LOCAL_DETAILS], run, line: undefined } })), [sideNode, setSideDetails]);
   const setSidePid = useCallback((pid: number) => setSideDetails((current) => ({ ...current, [sideNode || LOCAL_DETAILS]: { ...current[sideNode || LOCAL_DETAILS], pid } })), [sideNode, setSideDetails]);
-  const setSideTrace = useCallback((trace: string) => setSideDetails((current) => ({ ...current, [sideNode || LOCAL_DETAILS]: { ...current[sideNode || LOCAL_DETAILS], trace } })), [sideNode, setSideDetails]);
+  const setSideTrace = useCallback((trace: string) => setSideDetails((current) => ({ ...current, [sideNode || LOCAL_DETAILS]: { ...current[sideNode || LOCAL_DETAILS], trace, range: undefined } })), [sideNode, setSideDetails]);
   const sideView = (requestedSideView === 'log' && !sideRun || requestedSideView === 'investigate' && !sidePid || requestedSideView === 'files' && (!sideNode || !filesAvailable) || requestedSideView === 'cleanup' && !cleanupAvailable) ? 'machine' : requestedSideView;
 
   function focusedCwd() {
@@ -414,7 +415,7 @@ export function Desk() {
       await clientOf(node).call('chatflow-terminal.turn', {
         session_id: sessionId,
         text: `\`${run.command}\` failed with exit code ${run.exit_code} in ${run.cwd}. Explain the error from this Run's output and offer a fix.`,
-        intent: 'fix', term_id: pane.termId, run_id: run.id, automatic: true,
+        intent: 'fix', term_id: run.term_id, display_term_id: pane.termId, run_id: run.id, automatic: true,
       });
     })().catch((cause) => host.notify(`Could not explain the failed command: ${errorMessage(cause)}`));
   }), [doc.desks, projectId, update, host]);
@@ -436,10 +437,21 @@ export function Desk() {
     return session?.id;
   };
 
-  const onAsk = useCallback(async (text: string, intent: 'ask' | 'explain' | 'fix', runId?: string, target?: { node?: string }) => {
+  const onAsk = useCallback(async (text: string, intent: 'ask' | 'explain' | 'fix', runId?: string, target?: AskTarget) => {
     if (!desk) return;
-    let termPane = target ? desk.panes.find((pane) => pane.kind === 'term' && pane.node === target.node) : focusedTerm;
+    if (runId && !target?.termId) {
+      const node = target && 'node' in target ? target.node : focusedTerm?.node;
+      const owner = await clientOf(node).call<{rows: unknown[][]}>('memory.graph.query', {
+        cypher:'MATCH (r:CommandRun {key: $id})-[:IN_SHELL]->(s:Shell) RETURN s.key LIMIT 1', params:{id:runId}, limit:1,
+      }, { signal: AbortSignal.timeout(3000) }).catch(() => null);
+      const termId = owner?.rows[0]?.[0];
+      target = typeof termId === 'string' ? { ...target, node, termId } : { ...target, node, evidenceOnly:true };
+    }
+    const owner = target?.termId && desk.panes.find(pane => (!('node' in target) || pane.node === target.node) &&
+      (pane.termId === target.termId || pane.workers?.includes(target.termId!)));
+    let termPane = owner || (target && 'node' in target ? desk.panes.find(pane => pane.kind === 'term' && pane.node === target.node) : focusedTerm);
     if (!termPane) termPane = await openTerm(undefined, 'stage', 'shell', target?.node);
+    if (!termPane) { host.notify('The selected shell is unavailable.'); return; }
     if (termPane && !desk.stage.includes(termPane.id)) promote(termPane.id);
     // The AI runs on the computer the shell runs on, with that computer's terminal flow.
     const node = termPane?.node;
@@ -448,7 +460,7 @@ export function Desk() {
       host.notify(node ? `No conversation on ${nameOf(node)} yet: is it reachable?` : 'No conversation for this Desk yet.');
       return;
     }
-    void clientOf(node).call('chatflow-terminal.turn', { session_id: sessionId, text, intent, term_id: termPane?.termId, run_id: runId })
+    void clientOf(node).call('chatflow-terminal.turn', { session_id: sessionId, text, intent, term_id: target?.termId ?? termPane?.termId, display_term_id: termPane?.termId, reply_to: target?.replyTo, fresh:target?.fresh, observation: target?.observation, evidence_only: target?.evidenceOnly, run_id: runId, target_line: target?.line })
       .catch((cause) => host.notify(`Not asked: ${errorMessage(cause)}`));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [desk, projectId, focusedTerm, openTerm, promote, host, update, computers]);
@@ -467,8 +479,8 @@ export function Desk() {
   }, [addPane, home, desk, focusedTerm]);
 
   /** Side-pane actions always target the selected computer, including a manual override. */
-  const onSideAsk = useCallback((text: string, intent: 'ask' | 'explain' | 'fix', runId?: string) => {
-    void onAsk(text, intent, runId, { node: sideNode }).catch((cause) => host.notify(errorMessage(cause)));
+  const onSideAsk = useCallback((text: string, intent: 'ask' | 'explain' | 'fix', runId?: string, target?: AskTarget) => {
+    void onAsk(text, intent, runId, { ...target, node: sideNode }).catch((cause) => host.notify(errorMessage(cause)));
   }, [onAsk, sideNode, host]);
   const onSideShell = useCallback((command: string) => {
     void (async () => {
@@ -508,15 +520,38 @@ export function Desk() {
   const actions: TermActions = useMemo(() => ({
     runCommand: runIn,
     editCommand: (command) => line.current?.set(command),
-    openRun: (run) => {
-      const node = nodeOfTerm(run.term_id);
+    openRun: (run, lineNumber, sourceNode) => {
+      const node = sourceNode ?? nodeOfTerm(run.term_id);
       selectSideNode(node ?? '');
-      setSideDetails((current) => ({ ...current, [node || LOCAL_DETAILS]: { ...current[node || LOCAL_DETAILS], run: run.id } }));
+      setSideDetails((current) => ({ ...current, [node || LOCAL_DETAILS]: { ...current[node || LOCAL_DETAILS], run: run.id, line: lineNumber } }));
       setSideView('log'); columns.openSide();
     },
-    fix: (_pane, run) => void onAsk(`\`${run.command}\` failed with exit code ${run.exit_code}. What went wrong and how do I fix it?`, 'fix', run.id),
-    explain: (_pane, text) => void onAsk(`Explain: ${text}`, 'explain'),
-  }), [runIn, onAsk, nodeOfTerm, selectSideNode, setSideDetails, setSideView, columns]);
+    fix: (pane, run) => void onAsk('Why did this Run fail, and how can I fix it?', 'fix', run.id, { termId: run.term_id, node: pane.node }),
+    ask: (pane, text, intent, runId, target) => void onAsk(text, intent, runId, { termId: pane.termId, ...target, node: pane.node }),
+    openTrace: (pane, range) => {
+      selectSideNode(pane.node ?? '');
+      setSideDetails(current => ({ ...current, [pane.node || LOCAL_DETAILS]: { ...current[pane.node || LOCAL_DETAILS], trace:range.id, range } }));
+      setSideView('traces'); columns.openSide();
+    },
+    watch: async (pane, run, question, minutes) => {
+      if (!desk || !pane.termId) throw new Error('Select a shell.');
+      const session = await sessionOn(pane.node);
+      if (!session) throw new Error('This shell has no conversation.');
+      const from = Date.now();
+      const watch = { id: crypto.randomUUID(), session, question, node: pane.node, term: run.term_id, display: pane.termId,
+        run: run.id, errors: run.errors, from, until: from + minutes * 60_000 };
+      update(desk.id, owner => owner.watches?.some(w => w.run === run.id) ? owner : { ...owner, watches: [...(owner.watches ?? []), watch] });
+    },
+    watching: (run) => desk?.watches?.find(w => w.run === run.id),
+    stopWatch: (id) => {
+      const watch = desk?.watches?.find(w => w.id === id);
+      if (!desk || !watch) return;
+      update(desk.id, owner => ({ ...owner, watches: owner.watches?.filter(w => w.id !== id) }));
+      void clientOf(watch.node).call('chatflow-terminal.cancel', {session_id:watch.session, run_id:id}).catch(() => undefined);
+    },
+    peers: (pane) => desk?.panes.filter(other => other.kind === 'term' && other.termId && other.id !== pane.id) ?? [],
+
+  }), [runIn, onAsk, nodeOfTerm, selectSideNode, setSideDetails, setSideView, columns, desk, projectId, update]);
 
   // --- attention -------------------------------------------------------------------------------
   const everyPane = doc.desks.flatMap((entry) => entry.panes.map((pane) => ({ desk: entry, pane, attention: live.attention(pane) })));
@@ -635,7 +670,7 @@ export function Desk() {
     switch (pane.kind) {
       case 'term': return <TermPane pane={pane} sessionId={pane.node ? desk.sessions?.[pane.node] : desk.sessionId} computer={nameOf(pane.node)} home={home} slot={slot} actions={actions} onKeyboard={onTerminalKeyboard} {...common} />;
       case 'editor': return <EditorPane pane={pane} home={home} onRunReal={(command) => void onShell(command, 'pane')} {...common} />;
-      case 'run': return <RunPane pane={pane} home={home} onAsk={onAsk} {...common} />;
+      case 'run': return <RunPane pane={pane} sessionId={pane.node ? desk.sessions?.[pane.node] : desk.sessionId} home={home} onAsk={(text, intent, id, target) => void onAsk(text, intent, id, { ...target, node: pane.node })} {...common} />;
       case 'process': return <ProcessPane pane={pane} onAsk={onAsk} onSignal={onSignal} onInvestigate={onInvestigate} {...common} />;
       case 'alerts': return <AlertsPane pane={pane} onAsk={(text, intent, runId) => void onAsk(text, intent, runId, { node: pane.node })} onCommand={(command) => commandOn(pane.node, command)} {...common} />;
       case 'ssh': return <SshPane pane={pane} onShell={(command) => void onShell(command, 'pane')} onAsk={(text, intent) => void onAsk(text, intent)} {...common} />;
@@ -661,6 +696,12 @@ export function Desk() {
 
   return (
     <div className="ct-desk">
+      {doc.desks.flatMap(owner => (owner.watches ?? []).map(watch => <WatchMonitor key={watch.id} watch={watch} finish={message => {
+        update(owner.id, entry => ({ ...entry, watches: entry.watches?.filter(w => w.id !== watch.id) }));
+        const pane = owner.panes.find(p => p.termId === watch.display);
+        if (pane) { live.unseen.add(pane.id); live.changed(); }
+        host.notify(message);
+      }} />))}
       {bandTarget && createPortal(band, bandTarget)}
       <div ref={columns.work} className="ct-work" style={columns.style} inert={clusterOpen || undefined}>
         <nav className="ct-nav cx-sidebar" aria-label="Desks and computers" hidden={!columns.navOpen}>
@@ -723,7 +764,7 @@ export function Desk() {
             {stagePanes.map((pane, index) => <div key={pane.id} className="ct-cell">{renderPane(pane, index)}</div>)}
           </div>
           <ComputerScope node={focusedTerm?.node ?? null}>
-            <Line ref={line} termId={focusedTerm?.termId} sessionId={focusedTerm?.node ? desk.sessions?.[focusedTerm.node] : desk.sessionId} home={home} onShell={(command, how) => void onShell(command, how)} onAsk={(text, intent) => void onAsk(text, intent)} onEdit={onEdit}
+            <Line ref={line} termId={focusedTerm?.termId} sessionId={focusedTerm?.node ? desk.sessions?.[focusedTerm.node] : desk.sessionId} home={home} onShell={(command, how) => void onShell(command, how)} onAsk={(text, intent, replyTo, sourceTerm, fresh) => void onAsk(text, intent, undefined, { replyTo, fresh, termId: sourceTerm ?? focusedTerm?.termId, node:focusedTerm?.node })} onEdit={onEdit}
               disabled={fullscreen ? 'The terminal has the keyboard. Return to blocks or finish the program to use the Line.' : null} />
           </ComputerScope>
         </main>
@@ -748,7 +789,7 @@ export function Desk() {
               </div> : <ComputerScope key={sideNode ?? 'local'} node={sideNode ?? null}>
                 {sideView === 'alerts' && <AlertsPane {...sideFrame('alerts')} onAsk={onSideAsk} onCommand={(command) => commandOn(sideNode ?? undefined, command)} />}
                 {sideView === 'machine' && <Sidebar computer={nameOf(sideNode)} onAsk={onSideAsk} onSignal={onSignal} onInvestigate={onInvestigate} />}
-                {sideView === 'traces' && <Traces open={sideTrace} home={sideHome} onOpen={setSideTrace} onAsk={onSideAsk}
+                {sideView === 'traces' && <Traces range={details.range} open={sideTrace} home={sideHome} onOpen={setSideTrace} onAsk={onSideAsk}
                   onOpenRun={(runId) => { setSideRun(runId); setSideView('log'); }} />}
                 {sideView === 'ssh' && <SshPane {...sideFrame('ssh')} onShell={onSideShell} onAsk={onSideAsk} />}
                 {sideView === 'schedules' && <SchedulesPane {...sideFrame('schedules')} home={sideHome} />}
@@ -759,7 +800,7 @@ export function Desk() {
                   onOpenFile={(path) => addPane({ id: newId('pane'), kind: 'editor', title: path.split('/').pop() || path, cwd: sideHome, path, ...(sideNode ? { node: sideNode } : {}) })}
                   onOpenRun={(runId) => { setSideRun(runId); setSideView('log'); }}
                   onClose={() => { setSidePid(0); setSideView('machine'); }} />}
-                {sideView === 'log' && sideRun && <RunPane {...sideFrame('run', sideRun)} named home={sideHome} onAsk={onSideAsk} onRun={onSideShell} onClose={() => { setSideRun(''); setSideView('machine'); }} />}
+                {sideView === 'log' && sideRun && <RunPane {...sideFrame('run', sideRun)} sessionId={sideNode ? desk.sessions?.[sideNode] : desk.sessionId} anchorLine={details.line} named home={sideHome} onAsk={onSideAsk} onRun={onSideShell} onClose={() => { setSideRun(''); setSideView('machine'); }} />}
               </ComputerScope>}
             </div>
           </aside>

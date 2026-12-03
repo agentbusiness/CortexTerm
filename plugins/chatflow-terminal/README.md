@@ -1,4 +1,18 @@
-# Evidence and remembered fixes — source revision, 2026-11-07
+# Ask, Explain and Fix
+
+A reply links to a particular journal turn and source terminal. The Line can continue a recent
+conversation or start a new question. A selected Run, output line, pair of shells or trace interval
+supplies evidence for its own question. Comparing two shells reads facts from each selected runner.
+A timed watch stays on its Run and collects recorded observations until a new error, completion or
+deadline. It submits its question when the session is idle.
+
+The model can inspect bounded shell output, application locations, listeners and supported release
+metadata. A structured proposal names its command and the condition to check afterward. Reviewing
+an edit obtains a fresh risk assessment. Command execution and learning use the accepted Run’s
+identity. After completion the flow can inspect an application or port again when the proposal
+specified that check.
+
+## Evidence and remembered fixes — source revision, 2026-11-07
 
 The assistant now receives numbered excerpts from recorded command output, including sampled
 earlier errors and nearby lines. Its `recorded_output` tool can read another section from a Run
@@ -40,9 +54,9 @@ CortexCode's memory. This adds no shared protocol, plugin architecture or model-
 On activation, after a turn, and after a command finishes, an idle worker takes up completed
 terminal turns. It reads the real session journal, the facts and checks shown to the model, the
 answer, any command proposal, the next explicit user correction, and the actual proposed-command
-outcome. Proposal bindings are journaled; if the plugin missed an event during a restart, the
-first command in that shell after the proposal can be recovered from command history (within
-10 minutes and before the next manual request).
+outcome. Acceptance records the reviewed submission’s reserved Run identity before delivery.
+After a restart the learner checks that identity against the shell’s recorded Run. A manually
+entered command has its own identity.
 
 The learner extracts one short, evidence-backed lesson from a demonstrated command correction,
 a failed check followed by a successful check of the same command family, an explicit user

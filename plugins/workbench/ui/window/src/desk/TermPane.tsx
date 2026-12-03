@@ -12,10 +12,13 @@ import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import '@xterm/xterm/css/xterm.css';
 import { activeTheme, currentGround, useRuntime, subscribeTheme, useEvent, useJournal, connectTerminal } from '@cortex/sdk';
-import type { Ask, Assessment, OutputLine, Run, RunOutput, Threat } from './api';
+import type { Ask, AskTarget, Assessment, OutputLine, Run, RunOutput, Threat } from './api';
 import { quote, seconds, shortPath } from './api';
 import { live, useLive, type PaneRec } from './store';
 import { LineActions, RunPane } from './Views';
+import { AnswerText } from './AnswerText';
+import { CompareRuns } from './CompareRuns';
+import type { WatchQuestion } from './WatchQuestion';
 import { CommandOutput } from './CommandOutput';
 import { TerminalProgress, type RunProgress, type ProgressItem } from './terminal-progress';
 
@@ -27,9 +30,14 @@ function palette() {
 export interface TermActions {
   runCommand: (termId: string, command: string) => void;
   editCommand: (command: string) => void;
-  openRun: (run: Run) => void;
+  openRun: (run: Pick<Run, 'id' | 'term_id'>, line?: number, sourceNode?: string) => void;
   fix: (pane: PaneRec, run: Run) => void;
-  explain: (pane: PaneRec, text: string) => void;
+  ask: (pane: PaneRec, text: string, intent: 'ask' | 'fix' | 'explain', runId?: string, target?: AskTarget) => void;
+  openTrace: (pane: PaneRec, range: { id: string; from: number; to: number }) => void;
+  peers: (pane: PaneRec) => PaneRec[];
+  watch: (pane: PaneRec, run: Run, question: string, minutes: number) => Promise<void>;
+  watching: (run: Run) => WatchQuestion | undefined;
+  stopWatch: (id: string) => void;
 }
 
 /** Lines fetched per block (the full output is the LOG view's). */
@@ -102,6 +110,13 @@ export function TermPane({ pane, focused, sessionId, computer, home, onFocus, on
 interface Exchange {
   runId: string;
   at: number;
+  term: string;
+  session: string;
+  targetRun?: string;
+  targetLine?: number;
+  verifiedBy?: string;
+  consumed?: boolean;
+  trace?: {id:string; from:number; to:number};
   question: string;
   intent: string;
   answer: string;
@@ -118,7 +133,7 @@ interface Exchange {
   steps: Step[];
 }
 
-interface Step { command: string; output: string; exitCode: number | null; running: boolean }
+interface Step { tool: string; refused: boolean; command: string; output: string; exitCode: number | null; running: boolean }
 
 type Item = { kind: 'run'; at: number; run: Run } | { kind: 'ask'; at: number; exchange: Exchange };
 
@@ -159,8 +174,10 @@ function useExchanges(sessionId: string | undefined, termId: string): { exchange
       const data = (entry.data ?? {}) as Record<string, unknown>;
       const runId = String(data.run_id ?? '');
       if (entry.kind === 'user_message') {
-        if (data.term_id !== termId) continue;
-        const exchange: Exchange = { runId, at: entry.ts_ms, question: String(data.text ?? ''), intent: String(data.intent ?? 'ask'), answer: '', reasoning: '', reasoningActive: false, streaming: false, steps: [] };
+        if ((data.display_term_id ?? data.term_id) !== termId) continue;
+        const exchange: Exchange = { runId, term: String(data.term_id ?? termId), session: sessionId ?? '', targetLine: typeof data.target_line === 'number' ? data.target_line : undefined, targetRun: typeof data.target_run_id === 'string' ? data.target_run_id : undefined, at: entry.ts_ms, question: String(data.text ?? ''), intent: String(data.intent ?? 'ask'), answer: '', reasoning: '', reasoningActive: false, streaming: false, steps: [] };
+        const trace = data.trace_selection as Exchange['trace'];
+        if (trace && typeof trace.id === 'string' && Number.isFinite(trace.from) && Number.isFinite(trace.to)) exchange.trace = trace;
         byRun.set(runId, exchange);
         order.push(exchange);
         continue;
@@ -174,10 +191,13 @@ function useExchanges(sessionId: string | undefined, termId: string): { exchange
         exchange.streaming = Boolean(data.streaming);
         exchange.phase = typeof data.phase === 'string' ? data.phase : undefined;
       } else if (entry.kind === 'command_step') {
-        exchange.steps.push({ command: String(data.command ?? ''), output: String(data.output ?? ''), exitCode: typeof data.exit_code === 'number' ? data.exit_code : null, running: Boolean(data.running) });
+        exchange.steps.push({ tool: String(data.tool ?? 'run'), refused: data.refused === true, command: String(data.command ?? ''), output: String(data.output ?? ''), exitCode: typeof data.exit_code === 'number' ? data.exit_code : null, running: Boolean(data.running) });
       } else if (entry.kind === 'command_proposal') {
+        exchange.verifiedBy = typeof data.verification === 'string' ? data.verification : undefined;
         exchange.command = String(data.command ?? '');
         exchange.assessment = (data.assessment as Assessment | null) ?? null;
+      } else if (entry.kind === 'note' && ['terminal_proposal_run', 'terminal_proposal_outcome'].includes(String(data.purpose))) {
+        exchange.consumed = true;
       } else if (entry.kind === 'error') {
         exchange.error = String(data.message ?? 'The answer failed.');
       } else if (entry.kind === 'status') {
@@ -185,7 +205,7 @@ function useExchanges(sessionId: string | undefined, termId: string): { exchange
       }
     }
     return order.map((exchange) => ({ ...exchange, steps: [...exchange.steps] }));
-  }, [journal.entries, termId]);
+  }, [journal.entries, termId, sessionId]);
   return { exchanges, loaded: journal.status !== 'loading' };
 }
 
@@ -254,8 +274,8 @@ function Stream({ pane, termId, sessionId, home, actions, progress, visible }: {
       }}>
         <div className="ct-stream-inner" ref={content}>
           {items.map((item) => item.kind === 'run'
-            ? <RunBlock key={item.run.id} run={item.run} pane={pane} home={home} actions={actions} latest={item.run.id === runs.at(-1)?.id} progress={progress.runId === item.run.id ? progress.items : []} visible={visible} />
-            : <AskBlock key={`ask:${item.exchange.runId}`} exchange={item.exchange} pane={pane} termId={termId} actions={actions} fromHistory={Boolean(known.current?.has(item.exchange.runId))} />)}
+            ? <RunBlock lineAnswers={exchanges.filter(e => e.targetRun === item.run.id && e.targetLine && e.answer)} key={item.run.id} run={item.run} pane={pane} home={home} actions={actions} latest={item.run.id === runs.at(-1)?.id} progress={progress.runId === item.run.id ? progress.items : []} visible={visible} />
+            : <AskBlock key={`ask:${item.exchange.runId}`} exchange={item.exchange} pane={pane} actions={actions} />)}
         </div>
       </div>
       <div className="conversation-end">
@@ -268,7 +288,7 @@ function Stream({ pane, termId, sessionId, home, actions, progress, visible }: {
   );
 }
 
-function RunBlock({ run, pane, home, actions, latest, progress, visible }: { run: Run; pane: PaneRec; home: string; actions: TermActions; latest: boolean; progress: ProgressItem[]; visible: boolean }) {
+function RunBlock({ run, pane, home, actions, latest, progress, visible, lineAnswers }: { lineAnswers: Exchange[]; run: Run; pane: PaneRec; home: string; actions: TermActions; latest: boolean; progress: ProgressItem[]; visible: boolean }) {
   const client = useRuntime().client;
   const [output, setOutput] = useState<RunOutput | null>(null);
   const outputRef = useRef(output);
@@ -278,6 +298,7 @@ function RunBlock({ run, pane, home, actions, latest, progress, visible }: { run
   const windowVersion = useRef(0);
   const readOutput = useRef<() => void>(() => undefined);
   // Open by default: a card shows its output; folding one is the person's choice.
+  const answers = new Map(lineAnswers.map(answer => [answer.targetLine, answer.answer]));
   const [open, setOpen] = useState(true);
   void latest;
   const [view, setView] = useState<'out' | 'table' | 'log' | 'errors'>('out');
@@ -356,7 +377,7 @@ function RunBlock({ run, pane, home, actions, latest, progress, visible }: { run
         </div>)}
       </div>}
       {open && view === 'table' && table && <TableView table={table} />}
-      {open && view === 'log' && <div className="ct-block-log"><RunPane pane={{ id: `log-${run.id}`, kind: 'run', title: run.command, cwd: run.cwd, runId: run.id }} focused={false} bare inCard home={home} onRun={(command) => actions.runCommand(run.term_id, command)} onFocus={() => undefined} onShelf={() => undefined} onClose={() => setView('out')} onAsk={(text, intent, runId) => intent === 'fix' ? actions.fix(pane, run) : actions.explain(pane, runId ? text : text)} /></div>}
+      {open && view === 'log' && <div className="ct-block-log"><RunPane pane={{ id: `log-${run.id}`, kind: 'run', title: run.command, cwd: run.cwd, runId: run.id }} focused={false} bare inCard lineAnswers={answers} home={home} onRun={(command) => actions.runCommand(run.term_id, command)} onFocus={() => undefined} onShelf={() => undefined} onClose={() => setView('out')} onAsk={(text, intent, _, target) => actions.ask(pane, text, intent, run.id, { ...target, termId: run.term_id })} /></div>}
       {open && view === 'errors' && (
         <CommandOutput className="ct-block-out ct-mono" label="Command warnings and errors" initialFollowing={windowFrom.current === null} onFollowChange={followOutput}>
           {lines.filter((line) => line.level === 'error' || line.level === 'warn').map((line) => <Ansi key={line.n} line={line} />)}
@@ -373,18 +394,24 @@ function RunBlock({ run, pane, home, actions, latest, progress, visible }: { run
             <div key={line.n} className="ct-line-wrap">
               <Ansi line={line} />
               {line.hidden ? <span className="ct-frames ct-warn" title="Invisible characters or terminal codes were removed from this line; you and the assistant read the same text">hidden text removed</span> : null}
-              <LineActions text={line.text} cwd={run.cwd} command={run.command} onExplain={(text) => actions.explain(pane, text)} onRun={(command) => actions.runCommand(run.term_id, command)} />
+              <LineActions text={line.text} cwd={run.cwd} command={run.command} onExplain={() => actions.ask(pane, `Explain line ${line.n + 1} of this Run in context.`, 'explain', run.id, { termId: run.term_id, line: line.n + 1, observation: line.text })} onRun={(command) => actions.runCommand(run.term_id, command)} />
+              {answers.has(line.n + 1) && <div className="ct-line-answer"><AnswerText
+                text={answers.get(line.n + 1)!}
+                open={n => actions.openRun(run, n, pane.node)} /></div>}
             </div>
           ))}
         </CommandOutput>
       )}
       {open && run.fullscreen && <p className="ct-block-note ct-faint">full-screen program</p>}
+      {(running || actions.watching(run)) && <WatchControls run={run} pane={pane} actions={actions} />}
       {running && !run.fullscreen && <AskRow run={run} />}
       {open && !running && (
         <footer className="ct-block-acts">
           {failed && <button type="button" className="detent sm warn" onClick={() => actions.fix(pane, run)}>EXPLAIN · FIX</button>}
-          <button type="button" className="ct-act" onClick={() => actions.explain(pane, run.command)}>explain</button>
+          <button type="button" className="ct-act" onClick={() => actions.ask(pane, 'Explain what this command did here, using its recorded output.', 'explain', run.id, { termId: run.term_id, observation: run.command })}>explain</button>
           <button type="button" className="ct-act" onClick={() => actions.openRun(run)}>log</button>
+          {(failed || actions.peers(pane).length > 0) && <CompareRuns run={run} pane={pane} peers={actions.peers(pane)}
+            openLog={id => actions.openRun({ ...run, id })} ask={(text, target) => actions.ask(pane, text, 'explain', run.id, target)} />}
           <button type="button" className="ct-act" onClick={copy}>copy</button>
           <button type="button" className="ct-act" onClick={() => actions.runCommand(pane.termId ?? '', run.command)}>run again</button>
           <button type="button" className="ct-act" onClick={() => actions.editCommand(run.command)}>edit</button>
@@ -558,15 +585,56 @@ function AskForm({ termId, ask }: { termId: string; ask: Ask | null }) {
   );
 }
 
-function AskBlock({ exchange, pane, termId, actions, fromHistory }: { exchange: Exchange; pane: PaneRec; termId: string; actions: TermActions; fromHistory: boolean }) {
+function WatchControls({ run, pane, actions }: { run: Run; pane: PaneRec; actions: TermActions }) {
+  const [open, setOpen] = useState(false);
+  const [question, setQuestion] = useState('');
+  const [minutes, setMinutes] = useState('10');
+  const [error, setError] = useState('');
+  const watch = actions.watching(run);
+  if (watch) return <div className="ct-ask-reply"><span>{watch.question} · until {new Date(watch.until).toLocaleTimeString()}</span>
+    <button type="button" className="ct-act" onClick={() => actions.stopWatch(watch.id)}>Cancel watch</button></div>;
+  if (!open) return <button type="button" className="ct-act" onClick={() => setOpen(true)}>Watch with a question</button>;
+  return <form className="ct-ask-reply" onSubmit={async event => {
+    event.preventDefault();
+    try { await actions.watch(pane, run, question.trim(), Number(minutes)); setOpen(false); }
+    catch (cause) { setError(String(cause)); }
+  }}>
+    <input required maxLength={1000} value={question} onChange={e => setQuestion(e.target.value)} aria-label="Watch question" placeholder="What should I look for during this Run?" />
+    <label>Minutes <input type="text" inputMode="numeric" pattern="([1-9]|[1-5][0-9]|60)" required value={minutes} onChange={e => setMinutes(e.target.value)} size={2} /></label>
+    <button className="detent sm" disabled={!question.trim()}>Watch</button>
+    <button type="button" className="ct-act" onClick={() => setOpen(false)}>Cancel</button>{error && <span role="alert">{error}</span>}
+  </form>;
+}
+
+function AskBlock({ exchange, pane, actions }: { exchange: Exchange; pane: PaneRec; actions: TermActions }) {
   const [open, setOpen] = useState(true);
-  void fromHistory;
   const [done, setDone] = useState(false);
-  // The command block is shown on its own below; the gap it leaves in the text closes up.
-  const prose = exchange.answer.replace(/```[\s\S]*?(```|$)/g, '').replace(/\n{3,}/g, '\n\n').trim();
+  const { client } = useRuntime();
+  const [reply, setReply] = useState<string | null>(null);
+  const [edited, setEdited] = useState<string | null>(null);
+  const [editRisk, setEditRisk] = useState<Assessment | null>(null);
+  const [sending, setSending] = useState(false);
+  const [problem, setProblem] = useState('');
+  useEffect(() => {
+    if (edited === null) return;
+    let active = true;
+    const timer = setTimeout(() => { void client.call<Assessment>('terminal.assess', { term_id: exchange.term, input: edited })
+      .then(result => { if (active) setEditRisk(result); }).catch(cause => { if (active) setProblem(String(cause)); }); }, 150);
+    return () => { active = false; clearTimeout(timer); };
+  }, [edited, client, exchange.term]);
+  const risk = edited === null ? exchange.assessment : editRisk;
+  const accept = async () => {
+    if (!risk || sending) return;
+    setSending(true); setProblem('');
+    try {
+      await client.call('chatflow-terminal.accept', {session_id: exchange.session, term_id:exchange.term,
+        turn_id:exchange.runId, command:edited ?? exchange.command, assessment:risk});
+      seen();
+    } catch (cause) { setProblem(String(cause)); } finally { setSending(false); }
+  };
+  const prose = exchange.answer;
   const checking = exchange.steps.find((step) => step.running);
   const thinking = exchange.state === 'running' && !exchange.answer && !checking;
-  const risk = exchange.assessment;
   const seen = () => {
     setDone(true);
     live.unseen.delete(pane.id);
@@ -585,20 +653,37 @@ function AskBlock({ exchange, pane, termId, actions, fromHistory }: { exchange: 
         <div className="ct-ask-body">
           {exchange.steps.map((step, index) => <CheckStep key={index} step={step} />)}
           {exchange.reasoning.trim() && <ThinkingLine text={exchange.reasoning} active={exchange.reasoningActive && exchange.streaming && exchange.state === 'running'} />}
-          {prose && <p className="ct-reading"><Prose text={prose} />{exchange.streaming ? ' ▍' : ''}</p>}
+          {prose && <div className="ct-reading">{exchange.targetRun ? <AnswerText text={prose} open={line => actions.openRun({ id: exchange.targetRun!, term_id: exchange.term }, line, pane.node)} /> : <AnswerText text={prose} />}{exchange.streaming ? ' ▍' : ''}</div>}
           {exchange.error && <p className="ct-reading ct-warn">{exchange.error}</p>}
           {exchange.command && !exchange.streaming && (
             <div className="ct-proposal">
-              <code className="ct-mono">{exchange.command}</code>
+              {edited === null ? <code className="ct-mono">{exchange.command}</code> : <textarea aria-label="Edit proposed command" value={edited}
+                onChange={e => { setEdited(e.target.value); setEditRisk(null); }} />}
+              {exchange.verifiedBy && <p>Verify after running · {exchange.verifiedBy}</p>}
+              {risk && !risk.safe && <p className="ct-warn">{[...new Set([...risk.reasons, ...(risk.threats ?? []).map(t => t.text)])].join(' · ')}</p>}
               <div className="ct-proposal-row">
                 {risk && <span className={`ct-label ${risk.safe ? 'ct-ok' : 'ct-warn'}`}>{riskLabel(risk)}</span>}
-                {!done && <>
-                  <button type="button" className="detent solid" onClick={() => { actions.runCommand(termId, exchange.command!); seen(); }}>{risk && !risk.safe ? 'RUN ANYWAY' : 'RUN'}</button>
-                  <button type="button" className="detent" onClick={() => { actions.editCommand(exchange.command!); seen(); }}>EDIT</button>
+                {!done && !exchange.consumed && <>
+                  <button type="button" className="detent solid" disabled={sending || !risk} onClick={() => void accept()}>{sending ? 'SENDING' : risk?.safe ? 'RUN' : 'RUN ANYWAY'}</button>
+                  <button type="button" className="detent" onClick={() => { setEdited(edited === null ? exchange.command! : null); setEditRisk(null); }}>{edited === null ? 'EDIT' : 'CANCEL EDIT'}</button>
                 </>}
+                {problem && <><span role="alert">{problem}</span><button type="button" className="ct-act" onClick={() => actions.editCommand(edited ?? exchange.command!)}>Review in Line</button></>}
+
               </div>
             </div>
           )}
+          {exchange.trace && <button type="button" className="ct-act" onClick={() => actions.openTrace(pane, exchange.trace!)}>Open observed trace interval</button>}
+          {reply === null ? <button type="button" className="ct-act" onClick={() => setReply('')}>Reply to this</button> :
+            <form className="ct-ask-reply" onSubmit={event => {
+              event.preventDefault();
+              if (!reply.trim()) return;
+              actions.ask(pane, reply.trim(), 'ask', exchange.targetRun, { termId: exchange.term, replyTo: exchange.runId });
+              setReply(null);
+            }}>
+              <input autoFocus aria-label="Reply to this answer" value={reply} onChange={e => setReply(e.target.value)} />
+              <button className="detent sm" disabled={!reply.trim()}>Reply</button>
+              <button type="button" className="ct-act" onClick={() => setReply(null)}>Cancel</button>
+            </form>}
         </div>
       )}
     </article>
@@ -679,16 +764,6 @@ function Ansi({ line }: { line: OutputLine }) {
   return <div className={cls}>{parts.map((part, index) => <span key={index} style={part.style}>{part.text}</span>)}</div>;
 }
 
-/** The model's light markdown: **bold**, `code` and list bullets; nothing else is interpreted. */
-export function Prose({ text }: { text: string }) {
-  const parts = text.replace(/^\s*[-*]\s+/gm, '• ').split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return <>{parts.map((part, index) => {
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) return <b key={index}>{part.slice(2, -2)}</b>;
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) return <code key={index} className="ct-mono ct-inline-code">{part.slice(1, -1)}</code>;
-    return <span key={index}>{part.replace(/\*\*/g, '')}</span>;
-  })}</>;
-}
-
 /** A read-only command the flow ran on its own: the command and how it ended; the output folded. */
 function CheckStep({ step }: { step: Step }) {
   const [open, setOpen] = useState(false);
@@ -697,7 +772,7 @@ function CheckStep({ step }: { step: Step }) {
       <button type="button" className="ct-check-head" aria-expanded={open} title={open ? 'Fold' : 'Show the output'} onClick={() => setOpen((value) => !value)}>
         <code className="ct-mono">{step.command}</code>
         <span className="ct-block-meta">
-          {step.running ? <span className="ct-blue">running</span> : step.exitCode === null ? <span className="ct-warn">stopped</span> : step.exitCode === 0 ? <span className="ct-ok">✓</span> : <span className="ct-warn">✗ exit {step.exitCode}</span>}
+          {step.running ? <span className="ct-blue">running</span> : step.refused ? <span className="ct-warn">not run</span> : step.tool !== 'run' ? <span>result</span> : step.exitCode === null ? <span className="ct-warn">incomplete</span> : step.exitCode === 0 ? <span className="ct-ok">✓</span> : <span className="ct-warn">✗ exit {step.exitCode}</span>}
         </span>
       </button>
       {open && <CommandOutput className="ct-check-out ct-mono" label="Assistant command output" freezeWhilePaused>{step.output || (step.running ? 'Waiting for output…' : '(no output)')}</CommandOutput>}

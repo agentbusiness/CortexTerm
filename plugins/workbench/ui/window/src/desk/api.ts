@@ -3,6 +3,18 @@
  * `system@1` (metrics, processes, alerts, sweep) and `model@1` (info), as the window uses them.
  */
 
+export interface AskTarget {
+  node?: string;
+  termId?: string;
+  replyTo?: string;
+  fresh?: boolean;
+  observation?: string;
+  line?: number;
+  evidenceOnly?: boolean;
+}
+
+export type DeskAsk = (text: string, intent: 'ask' | 'explain' | 'fix', runId?: string, target?: AskTarget) => void;
+
 export interface Run {
   id: string;
   term_id: string;
