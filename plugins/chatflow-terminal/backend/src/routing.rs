@@ -219,7 +219,7 @@ pub fn shrink(messages: &mut [ChatMessage]) -> bool {
         if let Some(message) = messages[1..current].iter_mut().find(|message| {
             message.role != "system" && !message.content.starts_with("Saved CortexTerm memory") && message.content.len() > 120
         }) {
-            message.content = "[Earlier exchange omitted to fit this task. Current evidence follows.]".into();
+            message.content = "[Earlier exchange omitted to fit this task; recall about=conversation finds it. Current evidence follows.]".into();
             return true;
         }
     }

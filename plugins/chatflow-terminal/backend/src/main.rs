@@ -17,6 +17,7 @@ mod replay;
 mod security;
 mod context;
 mod evidence;
+mod readall;
 mod comparison;
 mod secrets;
 

@@ -44,6 +44,8 @@ const MAX_CONFIG_CALLS: usize = 3;
 const MAX_RECALLS: usize = 4;
 /// Read-only pages from recorded output, independent of shell checks.
 const MAX_OUTPUT_READS: usize = 4;
+/// Whole-output reads (`read_all_output`): each is up to `readall::MAX_PARTS` model calls.
+const MAX_WHOLE_READS: usize = 1;
 /// Keep the small-model working window bounded even when a borrowed model advertises more.
 const CONTEXT_TOKENS: u64 = 8192;
 /// A check that runs longer is stopped.
@@ -69,6 +71,8 @@ struct History {
     previous: Option<String>,
     skipped: Option<String>,
     request: Option<crate::task::Request>,
+    /// Earlier messages left out to keep the window small; `recall about=conversation` finds them.
+    omitted: usize,
 }
 
 /// One earlier check, short: the command, how it ended and the start of its output.
@@ -240,7 +244,7 @@ impl Flow {
     }
 
     pub fn prompts_present(&self) -> Result<(), String> {
-        for name in ["ask", "fix", "explain", "security", "learn"] {
+        for name in ["ask", "fix", "explain", "security", "learn", "read"] {
             let path = self.data_file(&format!("prompts/{name}.md"));
             if !path.is_file() {
                 return Err(format!("{name}.md is missing ({})", path.display()));
@@ -254,7 +258,7 @@ impl Flow {
 
     pub(crate) fn prompt(&self, intent: &str) -> Result<String, RpcError> {
         let name = match intent {
-            "fix" | "explain" | "security" | "learn" => intent,
+            "fix" | "explain" | "security" | "learn" | "read" => intent,
             _ => "ask",
         };
         let path = self.data_file(&format!("prompts/{name}.md"));
@@ -656,6 +660,9 @@ impl Flow {
         if let Some(request) = &history.request && !request.context.is_empty() {
             context.push(format!("Original goal and later instructions for this request, in order:\n{}", request.context));
         }
+        if history.omitted > 0 && !input.evidence_only {
+            context.push(format!("{} earlier messages of this conversation are not shown. recall about=conversation with a few words finds what was said or checked then.", history.omitted));
+        }
         if planning {
             context.push("The deliverable is a planning answer. Explain the pieces required, what the evidence establishes here, and the decision that changes the design. Installation can wait until requested.".into());
         }
@@ -686,7 +693,7 @@ impl Flow {
         // which states the size of the prompt they are part of.
         let services = if input.evidence_only { Vec::new() } else { self.services(&selection_query).await };
         let mut tools = if input.evidence_only { vec![crate::task::tool()] } else { vec![run_tool(), crate::observe::tool(), crate::task::tool(), recall::tool()] };
-        if input.term_id.is_some() && !input.evidence_only { tools.push(crate::evidence::tool()); }
+        if input.term_id.is_some() && !input.evidence_only { tools.extend([crate::evidence::tool(), crate::readall::tool()]); }
         if !skills.is_empty() {
             tools.push(skill_tool());
         }
@@ -705,6 +712,7 @@ impl Flow {
         let mut config_calls = 0;
         let mut recalls = 0;
         let mut output_reads = 0;
+        let mut whole_reads = 0;
         let mut rounds = 0;
         let mut seen: HashMap<String, String> = HashMap::new();
         let wants_command = input.continuing.is_none() && asks_for_command(&input.text);
@@ -720,6 +728,7 @@ impl Flow {
                     "config" => config_calls < MAX_CONFIG_CALLS,
                     "recall" => recalls < MAX_RECALLS,
                     "recorded_output" => output_reads < MAX_OUTPUT_READS,
+                    "read_all_output" => whole_reads < MAX_WHOLE_READS,
                     _ => step < MAX_CHECKS,
                 }
             }).cloned().collect();
@@ -901,10 +910,26 @@ impl Flow {
                     messages.push(reply);
                     continue;
                 }
+                if call.name == "read_all_output" {
+                    let result = if whole_reads >= MAX_WHOLE_READS {
+                        "The whole output was already read this turn. Answer from its notes; check a line with recorded_output.".to_owned()
+                    } else {
+                        whole_reads += 1;
+                        crate::readall::call(self, &call.arguments, input.term_id.as_deref(), session, cancel, |text| async move { self.phase(session, seq, &text).await }).await?
+                    };
+                    let _ = self.journal(session, COMMAND_STEP, json!({"command": "read the whole recorded output", "tool": "read_all_output", "running": false, "output": result, "run_id": run_id})).await;
+                    guarded = guarded.or_else(|| security::guarded_reasons(&result));
+                    let mut reply = ChatMessage::new("tool", format!("{result}\n\n(Their message: \"{}\")", input.text.trim()));
+                    reply.tool_call_id = Some(call.id.clone());
+                    reply.name = Some(call.name.clone());
+                    messages.push(reply);
+                    continue;
+                }
                 if call.name == "recall" {
                     self.phase(session, seq, "reading what CortexTerm remembers").await;
                     recalls += 1;
-                    let result = security::guard(&recall::call(self, &call.arguments, cwd.as_deref().unwrap_or(""), &self.env.home.to_string_lossy()).await);
+                    let here = recall::Conversation { session, term_id: input.term_id.as_deref(), current: run_id };
+                    let result = security::guard(&recall::call(self, &call.arguments, cwd.as_deref().unwrap_or(""), &self.env.home.to_string_lossy(), &here).await);
                     let _ = self.journal(session, COMMAND_STEP, json!({"command": format!("recall {}", call.arguments), "tool": "recall", "running": false, "output": result, "run_id": run_id})).await;
                     guarded = guarded.or_else(|| security::guarded_reasons(&result));
                     let mut reply = ChatMessage::new("tool", format!("{result}\n\n(Their message: \"{}\")", input.text.trim()));
@@ -1747,7 +1772,7 @@ impl Flow {
         } else {
             // Reserve room for each new feature; a long command or broad process list cannot
             // push the paired comparison or its caveats into a later global truncation.
-            [routing::bounded(&preamble, 1_100), routing::bounded(&recorded_output, 3_600),
+            [routing::bounded(&preamble, 1_100), routing::bounded(&recorded_output, 4_400),
              routing::bounded(&previous_success, 2_200), routing::bounded(&broad, 650)].join("\n")
         };
         (facts, guard)
@@ -1952,6 +1977,7 @@ impl Flow {
         }
         let keep = history.messages.len().saturating_sub(HISTORY_MESSAGES);
         history.messages.drain(..keep);
+        history.omitted = keep;
         history.request = request;
         history
     }

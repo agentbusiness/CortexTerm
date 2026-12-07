@@ -87,30 +87,21 @@ cortex-pack build plugins/mesh --install  # packs and installs; the frame hot-sw
   with the hash of its live data, languages, Docker, sessions and agents running, repositories by
   root commit), pushed to every member on connect and every 15 s.
 - **Tags**: a model plugin declares the work its model is for (`ModelInfo.tags`, today
-  `coding`); every request names one (`mesh.claim`, `mesh.place`, `mesh.capacity` take `tag`,
+  `coding`); every request names one (`mesh.claim` takes `tag`,
   `coding` when absent), and only a model with that tag takes it, here or on a member. A coding
   call never lands on a model that is there for other work, and the reverse.
   A claim whose tag no model has yet waits for one (one wait per tag, in age order): it looks
   again whenever the models change (a model plugin here starts or swaps, a member connects, goes
   or sends its card); a claim that does not wait hears `busy`.
-- **Where a session's model runs** (`place.rs`, `mesh.place {session_id, tag, wait, remote_only}`):
-  the host's decision, once per run; the frame then routes that session's model calls (their
-  `cache_key` is the session id) to the chosen computer until `mesh.place.end`. The order is
-  fixed: this computer first, then the local network, then remote; within a tier the higher
-  variant wins (medium over small), then the faster one; only a model of the same family as this
-  computer's, tagged for the session's work, counts. A model is taken only when free: running nothing (an agent never slows
-  another's tokens down) or, for a person's turn, nothing a person waits for (the engine gives a
-  person's request every step over agent work). A person's turn waits for the first model to free
-  up (the chat shows "Waiting for a free model"); an agent takes what is free now or stays queued
-  here, and an agent that would wait for this computer's model starts on a free member's instead
-  (the agents plugin asks with `remote_only`). The routed client (`borrow.rs`, hello scope
-  `sessions`) is one per member, opened on first use; this node's own model keeps serving
-  everything else. A lender that goes away drops its routes: the session's next call runs here.
-- **`mesh.capacity`**: how many members could take a session's model calls now. The chat flow
-  gives its planner that number in one sentence, so it makes the tasks that can run side by side
-  separate and names what must wait for what (`depends_on`).
-- **A node without a model** (`service.rs` `auto_place`): borrows a reachable member's whole
-  model category (the client takes the category over) and stops when that member goes away.
+- **Where a model call runs** (`mesh.claim`, the one way): before each model call the app asks
+  the computers that serve the call's tag for one slot, this computer first, then the local
+  network, then remote. The computer that owns the model decides: it grants while it has a slot
+  free, as many as its model declares, to any number of sessions from any computer. Every model
+  with the tag counts, whatever its family. When none grants now the claim waits at every model
+  it could use and the first grant wins. The frame then routes that session's model calls (their
+  `cache_key` is the session id) to the granting computer (`place.rs`, `borrow.rs` hello scope
+  `sessions`); the call gives its slot back when it ends (`mesh.release`), and `mesh.place.end`
+  ends the run. A lender that goes away drops its routes: the session's next call claims again.
 - `mesh.call {node, method, params}` forwards one lendable call to a member, with stream items
   passed through.
 - Relays: n0's public ones by default; a company's own go in the plugin's config (`relays`).

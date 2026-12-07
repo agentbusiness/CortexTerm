@@ -22,6 +22,25 @@ twelve-page limit and 3,600-byte context cap; each turn permits four follow-up r
 The existing backend response is line-bounded, not byte-bounded. These reads never rerun commands
 or earn successful-repair credit.
 
+## Long outputs: search, counts and whole reads — source revision, 2026-12-07
+
+Taken from Recursive Language Models (Zhang and Khattab, 2025): the model never gets a long output
+whole; code keeps it, and the model asks for the parts it needs.
+
+- `recorded_output` takes `match`: a word (case-insensitive) or `level>=error` / `level>=warn`,
+  searched by the terminal over every line. Matches keep their original line numbers, and the reply
+  says how many lines match in the whole Run.
+- The first evidence for a Run starts with counts made by code over all of it: error and warning
+  lines, and the five most frequent error (else warning) lines, grouped when they differ only in
+  numbers. The model repeats these numbers instead of counting samples.
+- `read_all_output` answers a question that needs every line. Code splits the output (or its
+  matching lines) into parts of about 10 KB, at most eight; each part gets a fresh model call with
+  only the question and that part (prompt `data/prompts/read.md`), and the turn reads the parts'
+  short notes with their line numbers. The reply states the coverage, and what was not read. One
+  such read per turn: it costs up to eight model calls.
+- Earlier messages left out of the window stay reachable: `recall about=conversation` searches this
+  conversation's journal on this terminal, and the turn says how many messages are not shown.
+
 For a failed command, the flow also looks for the latest earlier completed success of the exact
 command, in the exact folder, on the same machine. It compares recorded branches, durations and
 available historical OS/exact-name Homebrew version observations. Missing history stays unknown;
